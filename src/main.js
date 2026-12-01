@@ -1,0 +1,453 @@
+import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from './db.js';
+import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
+import { writeArticle, friendlyError, DEFAULT_MODEL } from './generate.js';
+import { articleToDocx, docxFileName } from './word.js';
+import { DEFAULT_PROMPT } from './default-prompt.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const DEFAULTS = {
+  apiKey: '', model: DEFAULT_MODEL, time: '10:00', days: [0, 1, 2, 3, 4],
+  skipHolidays: true, skipErev: false, basePrompt: DEFAULT_PROMPT, autoSave: true,
+};
+let settings = { ...DEFAULTS };
+let busy = null; // { label, chars, abort }
+let swReg = null;
+
+// ---------- הגדרות ----------
+async function loadSettings() {
+  settings = { ...DEFAULTS, ...((await kvGet('settings')) || {}) };
+}
+async function saveSettings() { await kvSet('settings', settings); }
+const timeMinutes = () => { const [h, m] = settings.time.split(':').map(Number); return h * 60 + (m || 0); };
+
+// ---------- התראות ----------
+async function notify(title, body, articleId) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const opts = { body, icon: './icons/icon-192.png', badge: './icons/icon-192.png', tag: 'article-' + (articleId || 'msg'), requireInteraction: !!articleId, data: { id: articleId }, lang: 'he', dir: 'rtl' };
+  try {
+    const reg = swReg || (await navigator.serviceWorker?.ready);
+    if (reg) return reg.showNotification(title, opts);
+  } catch {}
+  const n = new Notification(title, opts);
+  n.onclick = () => { window.focus(); if (articleId) location.hash = '#/article/' + articleId; };
+}
+
+function toast(msg, kind = '') {
+  const t = document.createElement('div');
+  t.className = 'toast ' + kind;
+  t.textContent = msg;
+  $('#toasts').append(t);
+  setTimeout(() => t.classList.add('show'), 10);
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 400); }, 4500);
+}
+
+// ---------- שמירה לתיקייה ----------
+async function folderHandle() { return kvGet('folder'); }
+async function saveToFolder(a, interactive) {
+  const dir = await folderHandle();
+  if (!dir) return false;
+  let perm = await dir.queryPermission({ mode: 'readwrite' });
+  if (perm !== 'granted' && interactive) perm = await dir.requestPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') return false;
+  const blob = await articleToDocx(a);
+  const fh = await dir.getFileHandle(docxFileName(a), { create: true });
+  const w = await fh.createWritable();
+  await w.write(blob);
+  await w.close();
+  a.savedFile = fh.name;
+  await putArticle(a);
+  return true;
+}
+async function download(a) {
+  const blob = await articleToDocx(a);
+  if (window.showSaveFilePicker) {
+    try {
+      const fh = await window.showSaveFilePicker({ suggestedName: docxFileName(a), startIn: 'documents', id: 'save-docx',
+        types: [{ description: 'מסמך Word', accept: { 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'] } }] });
+      const w = await fh.createWritable(); await w.write(blob); await w.close();
+      toast('הקובץ נשמר', 'ok');
+      return;
+    } catch (e) { if (e?.name === 'AbortError') return; }
+  }
+  const url = URL.createObjectURL(blob);
+  const link = Object.assign(document.createElement('a'), { href: url, download: docxFileName(a) });
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// ---------- כתיבה ----------
+async function historyForPrompt(excludeId) {
+  return (await allArticles()).filter((a) => a.id !== excludeId).slice(0, 400)
+    .map((a) => ({ title: a.title, main_keyword: a.main_keyword }));
+}
+
+async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
+  if (busy) { toast('כבר נכתב מאמר כרגע, רגע בבקשה'); return; }
+  if (!settings.apiKey) { toast('צריך להזין מפתח API בהגדרות', 'err'); location.hash = '#/settings'; return; }
+  const abort = new AbortController();
+  busy = { label: rewriteOf ? 'כותב מחדש את המאמר...' : 'כותב את המאמר של היום...', chars: 0, abort };
+  render();
+  try {
+    const prev = rewriteOf ? await getArticle(rewriteOf) : null;
+    const res = await writeArticle({
+      apiKey: settings.apiKey, model: settings.model, basePrompt: settings.basePrompt,
+      history: await historyForPrompt(rewriteOf), dateKey: prev?.date || dateKey,
+      previous: prev && pick(prev), feedback, signal: abort.signal,
+      onProgress: (c) => { busy.chars = c; updateProgress(); },
+    });
+    let a;
+    if (prev) {
+      a = { ...prev, ...pick(res), versions: [...(prev.versions || []), { ...pick(prev), at: prev.updatedAt || prev.createdAt }], updatedAt: Date.now(), model: res.model };
+    } else {
+      a = { id: crypto.randomUUID(), date: dateKey, createdAt: Date.now(), auto: !!auto, model: res.model, ...pick(res) };
+    }
+    await putArticle(a);
+    if (settings.autoSave) { try { await saveToFolder(a, !auto); } catch (e) { console.warn(e); } }
+    busy = null;
+    notify(prev ? 'הגרסה החדשה מוכנה' : 'המאמר היומי מוכן! ✍️', a.title, a.id);
+    toast(prev ? 'הגרסה החדשה מוכנה' : 'המאמר מוכן: ' + a.title, 'ok');
+    location.hash = '#/article/' + a.id;
+    return a;
+  } catch (e) {
+    busy = null;
+    if (abort.signal.aborted) { toast('הכתיבה בוטלה'); render(); return; }
+    const msg = friendlyError(e);
+    console.error(e);
+    if (auto) {
+      const st = (await kvGet('autoState')) || {};
+      st.attempts = (st.date === dateKey ? st.attempts || 0 : 0) + 1;
+      st.date = dateKey; st.lastError = msg; st.retryAt = Date.now() + 15 * 60 * 1000;
+      await kvSet('autoState', st);
+      if (st.attempts >= 3) notify('המאמר היומי לא נכתב', msg + ' אפשר ללחוץ "כתוב מאמר עכשיו".');
+    }
+    toast(msg, 'err');
+    render();
+  }
+}
+const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown });
+
+// ---------- תזמון ----------
+async function hasArticleFor(dateKey) {
+  return (await allArticles()).some((a) => a.date === dateKey);
+}
+async function schedulerTick() {
+  if (busy || !settings.apiKey) return;
+  const now = israelNow();
+  if (now.minutes < timeMinutes()) return;
+  if (!isWritingDay(now.dateKey, now.weekday, settings).ok) return;
+  const st = (await kvGet('autoState')) || {};
+  if (st.doneDate === now.dateKey) return;
+  if (await hasArticleFor(now.dateKey)) { st.doneDate = now.dateKey; await kvSet('autoState', st); return; }
+  if (st.date === now.dateKey && (st.attempts >= 3 || Date.now() < (st.retryAt || 0))) return;
+  const run = async () => {
+    const st2 = (await kvGet('autoState')) || {};
+    if (st2.doneDate === now.dateKey || (await hasArticleFor(now.dateKey))) return;
+    const a = await runWrite({ dateKey: now.dateKey, auto: true });
+    if (a) await kvSet('autoState', { ...((await kvGet('autoState')) || {}), doneDate: now.dateKey, attempts: 0, lastError: null });
+  };
+  // מונע כתיבה כפולה אם האפליקציה פתוחה בשני חלונות
+  if (navigator.locks) await navigator.locks.request('daily-article', { ifAvailable: true }, (l) => l && run());
+  else await run();
+}
+
+// ---------- תצוגה ----------
+function mdToHtml(md) {
+  const inline = (s) => esc(s).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  let html = '', list = null;
+  const close = () => { if (list) { html += `</${list}>`; list = null; } };
+  for (const raw of String(md || '').split('\n')) {
+    const l = raw.trim(); let m;
+    if (!l) { close(); continue; }
+    if ((m = l.match(/^###\s+(.*)/))) { close(); html += `<h3>${inline(m[1])}</h3>`; }
+    else if ((m = l.match(/^#{1,2}\s+(.*)/))) { close(); html += `<h2>${inline(m[1])}</h2>`; }
+    else if ((m = l.match(/^[-*•]\s+(.*)/))) { if (list !== 'ul') { close(); html += '<ul>'; list = 'ul'; } html += `<li>${inline(m[1])}</li>`; }
+    else if ((m = l.match(/^\d+[.)]\s+(.*)/))) { if (list !== 'ol') { close(); html += '<ol>'; list = 'ol'; } html += `<li>${inline(m[1])}</li>`; }
+    else { close(); html += `<p>${inline(l)}</p>`; }
+  }
+  close();
+  return html;
+}
+const words = (md) => String(md || '').replace(/[#*\-]/g, ' ').split(/\s+/).filter(Boolean).length;
+const fmtDate = (k) => { const d = new Date(k + 'T12:00:00Z'); return `יום ${DAY_NAMES[d.getUTCDay()]}, ${d.getUTCDate()}.${d.getUTCMonth() + 1}.${d.getUTCFullYear()}`; };
+
+function updateProgress() {
+  const el = $('#progress-text');
+  if (el && busy) el.textContent = busy.chars ? `נכתבו כ-${Math.round(busy.chars / 6).toLocaleString('he-IL')} מילים...` : 'חושב על נושא ומתכנן את המאמר...';
+}
+
+function busyCard() {
+  return `<section class="card busy"><div class="spinner"></div><div><h2>${esc(busy.label)}</h2><p id="progress-text" class="muted"></p></div>
+    <button class="btn ghost" id="cancel">ביטול</button></section>`;
+}
+
+async function viewHome() {
+  const now = israelNow();
+  const list = await allArticles();
+  const today = list.find((a) => a.date === now.dateKey);
+  const day = isWritingDay(now.dateKey, now.weekday, settings);
+  const slot = nextWritingSlot(settings, !!today);
+  const st = (await kvGet('autoState')) || {};
+  let status = '';
+  if (!settings.apiKey) status = `<div class="alert">כדי שהאפליקציה תכתוב לבד, צריך להזין מפתח API. <a href="#/settings">להגדרות</a></div>`;
+  else if (!('Notification' in window) || Notification.permission !== 'granted') status = `<div class="alert soft">ההתראות כבויות. <button class="link" id="perm">לאפשר התראות</button> כדי לקבל בועה כשהמאמר מוכן.</div>`;
+  if (st.date === now.dateKey && st.lastError && !today) status += `<div class="alert">ניסיון הכתיבה האחרון נכשל: ${esc(st.lastError)}</div>`;
+
+  let next = '';
+  if (slot) next = slot.today ? `היום ב-${settings.time}` : slot.tomorrow ? `מחר ב-${settings.time}` : `${fmtDate(slot.dateKey)} ב-${settings.time}`;
+  const holidayNote = day.holiday ? `<p class="muted">היום ${esc(day.holiday)}, אין כתיבה אוטומטית.</p>` : '';
+
+  return `
+    ${status}
+    ${busy ? busyCard() : ''}
+    <section class="card hero">
+      <div>
+        <p class="muted">${fmtDate(now.dateKey)} · ${esc(hebrewDateLabel(now.dateKey))}</p>
+        <h2>${today ? 'המאמר של היום מוכן' : 'המאמר של היום עוד לא נכתב'}</h2>
+        ${holidayNote}
+        <p class="muted">המאמר האוטומטי הבא: <strong>${esc(next || 'לא מתוכנן')}</strong></p>
+      </div>
+      <div class="actions">
+        ${today ? `<a class="btn" href="#/article/${today.id}">לקריאת המאמר</a>` : ''}
+        <button class="btn ${today ? 'ghost' : ''}" id="write-now" ${busy ? 'disabled' : ''}>כתוב מאמר עכשיו</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row-between"><h2>מאמרים אחרונים</h2><a href="#/archive">לכל הארכיון</a></div>
+      ${list.length ? `<ul class="items">${list.slice(0, 5).map(itemHtml).join('')}</ul>` : '<p class="muted">עדיין אין מאמרים. המאמר הראשון ייכתב במועד הבא, או בלחיצה על "כתוב מאמר עכשיו".</p>'}
+    </section>`;
+}
+
+const itemHtml = (a) => `<li><a href="#/article/${a.id}"><span class="t">${esc(a.title)}</span><span class="muted small">${fmtDate(a.date)} · ${words(a.body_markdown).toLocaleString('he-IL')} מילים${a.versions?.length ? ` · ${a.versions.length + 1} גרסאות` : ''}</span></a></li>`;
+
+let searchQ = '';
+async function viewArchive() {
+  const list = await allArticles();
+  const q = searchQ.trim().toLowerCase();
+  const res = q ? list.filter((a) => [a.title, a.topic, a.main_keyword, a.meta_description, (a.tags || []).join(' '), a.body_markdown].join(' ').toLowerCase().includes(q)) : list;
+  return `${busy ? busyCard() : ''}<section class="card">
+    <h2>ארכיון המאמרים <span class="muted small">(${list.length})</span></h2>
+    <input id="search" type="search" placeholder="חיפוש לפי כותרת, מילת מפתח, תגית או טקסט..." value="${esc(searchQ)}" autocomplete="off">
+    ${res.length ? `<ul class="items">${res.map(itemHtml).join('')}</ul>` : `<p class="muted">${q ? 'לא נמצאו מאמרים.' : 'הארכיון ריק.'}</p>`}
+  </section>`;
+}
+
+async function viewArticle(id, mode) {
+  const a = await getArticle(id);
+  if (!a) return `<section class="card"><p>המאמר לא נמצא.</p><a href="#/archive">לארכיון</a></section>`;
+  if (mode === 'edit') {
+    return `<section class="card edit">
+      <h2>עריכת מאמר</h2>
+      <label>כותרת<input id="e-title" value="${esc(a.title)}"></label>
+      <label>מילת מפתח ראשית<input id="e-kw" value="${esc(a.main_keyword)}"></label>
+      <label>תיאור מטא <span class="muted small" id="meta-count"></span><textarea id="e-meta" rows="2">${esc(a.meta_description)}</textarea></label>
+      <label>תגיות (מופרדות בפסיק)<input id="e-tags" value="${esc((a.tags || []).join(', '))}"></label>
+      <label>מילות מפתח זנב ארוך (שורה לכל אחת)<textarea id="e-lt" rows="4">${esc((a.long_tail_keywords || []).join('\n'))}</textarea></label>
+      <label>גוף המאמר <span class="muted small">(## כותרת H2, ### כותרת H3, - בולט, **מודגש**)</span><textarea id="e-body" rows="24">${esc(a.body_markdown)}</textarea></label>
+      <div class="actions"><button class="btn" id="save-edit">שמירה</button><a class="btn ghost" href="#/article/${a.id}">ביטול</a></div>
+    </section>`;
+  }
+  return `${busy ? busyCard() : ''}
+  <article class="card article">
+    <p class="muted small">${fmtDate(a.date)} · ${words(a.body_markdown).toLocaleString('he-IL')} מילים${a.savedFile ? ` · נשמר בתיקייה: ${esc(a.savedFile)}` : ''}</p>
+    <h1>${esc(a.title)}</h1>
+    <div class="toolbar">
+      <button class="btn" id="dl">הורדת Word</button>
+      <button class="btn ghost" id="copy">העתקת הטקסט</button>
+      <a class="btn ghost" href="#/article/${a.id}/edit">עריכה</a>
+      <button class="btn ghost" id="rewrite" ${busy ? 'disabled' : ''}>כתוב מחדש</button>
+      <button class="btn ghost danger" id="del">מחיקה</button>
+    </div>
+    <div id="rewrite-box" class="rewrite" hidden>
+      <label>מה לשפר? (לא חובה)<textarea id="feedback" rows="3" placeholder="לדוגמה: יותר הומור, פחות מונחים מקצועיים, להוסיף מתכון, נושא אחר לגמרי..."></textarea></label>
+      <div class="actions"><button class="btn" id="do-rewrite">כתוב גרסה חדשה</button><button class="btn ghost" id="cancel-rewrite">ביטול</button></div>
+    </div>
+    <details class="seo" open>
+      <summary>פרטי SEO</summary>
+      <dl>
+        ${seoRow('מילת מפתח ראשית', a.main_keyword)}
+        ${seoRow(`תיאור מטא (${(a.meta_description || '').length} תווים)`, a.meta_description)}
+        ${seoRow('תגיות', (a.tags || []).join(', '))}
+        ${seoRow('זנב ארוך', (a.long_tail_keywords || []).join(' · '))}
+      </dl>
+    </details>
+    <div class="body">${mdToHtml(a.body_markdown)}</div>
+    ${a.versions?.length ? `<details class="versions"><summary>גרסאות קודמות (${a.versions.length})</summary><ul>${a.versions.map((v, i) => `<li><span>${esc(v.title)}</span> <button class="link" data-restore="${i}">שחזור גרסה זו</button></li>`).join('')}</ul></details>` : ''}
+  </article>`;
+}
+const seoRow = (k, v) => `<div><dt>${k}</dt><dd><span>${esc(v)}</span><button class="link copy" data-copy="${esc(v)}">העתקה</button></dd></div>`;
+
+async function viewSettings() {
+  const folder = await folderHandle();
+  const notif = !('Notification' in window) ? 'לא נתמך' : Notification.permission === 'granted' ? 'פעילות ✓' : Notification.permission === 'denied' ? 'חסומות (יש לאפשר בהגדרות Chrome)' : 'כבויות';
+  return `<section class="card settings">
+    <h2>הגדרות</h2>
+    <label>מפתח API של Claude
+      <input id="s-key" type="password" value="${esc(settings.apiKey)}" placeholder="sk-ant-..." autocomplete="off" spellcheck="false">
+      <span class="muted small">נשמר רק במחשב הזה. יוצרים מפתח ב-<a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>.</span>
+    </label>
+    <div class="grid2">
+      <label>שעת כתיבה<input id="s-time" type="time" value="${esc(settings.time)}"></label>
+      <label>מודל<select id="s-model">
+        ${[['claude-opus-5-5', 'Claude Opus 5.5 (מומלץ, איכות גבוהה)'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (זול יותר)']].map(([v, l]) => `<option value="${v}" ${settings.model === v ? 'selected' : ''}>${l}</option>`).join('')}
+      </select></label>
+    </div>
+    <fieldset><legend>ימי כתיבה</legend>
+      <div class="days">${DAY_NAMES.map((n, i) => `<label class="chip"><input type="checkbox" data-day="${i}" ${settings.days.includes(i) ? 'checked' : ''}>${n}</label>`).join('')}</div>
+    </fieldset>
+    <label class="check"><input type="checkbox" id="s-hol" ${settings.skipHolidays ? 'checked' : ''}> לדלג על חגי ישראל (ראש השנה, יום כיפור, סוכות, שמחת תורה, פסח, שבועות, יום העצמאות)</label>
+    <label class="check"><input type="checkbox" id="s-erev" ${settings.skipErev ? 'checked' : ''}> לדלג גם על ערבי חג</label>
+    <fieldset><legend>שמירת קובצי Word</legend>
+      <p class="muted small">${folder ? `תיקייה נבחרה: <strong>${esc(folder.name)}</strong>` : 'לא נבחרה תיקייה. אפשר תמיד להוריד מכל מאמר.'}</p>
+      <div class="actions"><button class="btn ghost" id="pick-folder">${folder ? 'החלפת תיקייה' : 'בחירת תיקייה לשמירה אוטומטית'}</button></div>
+      <label class="check"><input type="checkbox" id="s-autosave" ${settings.autoSave ? 'checked' : ''}> לשמור כל מאמר חדש לתיקייה אוטומטית</label>
+    </fieldset>
+    <fieldset><legend>התראות</legend>
+      <p class="muted small">מצב: ${notif}</p>
+      <div class="actions"><button class="btn ghost" id="perm">אפשר התראות</button><button class="btn ghost" id="test-notif">בועת בדיקה</button></div>
+    </fieldset>
+    <label>פרומפט בסיס לכל המאמרים
+      <textarea id="s-prompt" rows="18">${esc(settings.basePrompt)}</textarea>
+      <span class="muted small">הסימון "[   ]" יוחלף בנושא שהאפליקציה בוחרת. <button class="link" id="reset-prompt">שחזור הפרומפט המקורי</button></span>
+    </label>
+    <div class="actions"><button class="btn" id="save-settings">שמירת הגדרות</button></div>
+  </section>
+  <section class="card">
+    <h2>גיבוי</h2>
+    <p class="muted small">כל המאמרים נשמרים בתוך האפליקציה במחשב הזה. מומלץ לגבות מדי פעם.</p>
+    <div class="actions"><button class="btn ghost" id="export">ייצוא גיבוי</button><label class="btn ghost file">ייבוא גיבוי<input type="file" id="import" accept=".json" hidden></label></div>
+  </section>`;
+}
+
+// ---------- ניתוב ----------
+async function render() {
+  const h = location.hash || '#/';
+  const [, page, id, mode] = h.split('/');
+  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.getAttribute('href') === '#/' + (page || '') || (page === 'article' && a.getAttribute('href') === '#/archive')));
+  let html;
+  if (page === 'archive') html = await viewArchive();
+  else if (page === 'article') html = await viewArticle(id, mode);
+  else if (page === 'settings') html = await viewSettings();
+  else html = await viewHome();
+  const main = $('#main');
+  const focusSearch = document.activeElement?.id === 'search';
+  main.innerHTML = html;
+  updateProgress();
+  bind(page, id, mode);
+  if (focusSearch) { const s = $('#search'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }
+}
+
+function bind(page, id, mode) {
+  $('#cancel')?.addEventListener('click', () => busy?.abort.abort());
+  $('#write-now')?.addEventListener('click', () => runWrite({ dateKey: israelNow().dateKey, auto: false }));
+  document.querySelectorAll('#perm').forEach((b) => b.addEventListener('click', async () => { await Notification.requestPermission(); render(); }));
+  $('#search')?.addEventListener('input', (e) => { searchQ = e.target.value; render(); });
+
+  if (page === 'article' && mode === 'edit') {
+    const meta = $('#e-meta'); const cnt = () => ($('#meta-count').textContent = `(${meta.value.length} תווים)`); cnt(); meta.addEventListener('input', cnt);
+    $('#save-edit').addEventListener('click', async () => {
+      const a = await getArticle(id);
+      Object.assign(a, {
+        title: $('#e-title').value.trim(), main_keyword: $('#e-kw').value.trim(), meta_description: meta.value.trim(),
+        tags: $('#e-tags').value.split(',').map((s) => s.trim()).filter(Boolean),
+        long_tail_keywords: $('#e-lt').value.split('\n').map((s) => s.trim()).filter(Boolean),
+        body_markdown: $('#e-body').value, updatedAt: Date.now(),
+      });
+      await putArticle(a);
+      toast('נשמר', 'ok');
+      location.hash = '#/article/' + id;
+    });
+  } else if (page === 'article') {
+    $('#dl')?.addEventListener('click', async () => {
+      const a = await getArticle(id);
+      if (await folderHandle()) { try { if (await saveToFolder(a, true)) { toast('נשמר בתיקייה: ' + a.savedFile, 'ok'); render(); return; } } catch (e) { console.warn(e); } }
+      download(a);
+    });
+    $('#copy')?.addEventListener('click', async () => {
+      const a = await getArticle(id);
+      const tmp = document.createElement('div'); tmp.innerHTML = `<h1>${esc(a.title)}</h1>` + mdToHtml(a.body_markdown);
+      const html = tmp.innerHTML; const text = a.title + '\n\n' + a.body_markdown.replace(/\*\*/g, '').replace(/^#+\s*/gm, '');
+      try { await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })]); }
+      catch { await navigator.clipboard.writeText(text); }
+      toast('הטקסט הועתק', 'ok');
+    });
+    $('#rewrite')?.addEventListener('click', () => { $('#rewrite-box').hidden = false; $('#feedback').focus(); });
+    $('#cancel-rewrite')?.addEventListener('click', () => ($('#rewrite-box').hidden = true));
+    $('#do-rewrite')?.addEventListener('click', () => runWrite({ rewriteOf: id, feedback: $('#feedback').value }));
+    $('#del')?.addEventListener('click', async () => {
+      const b = $('#del');
+      if (b.dataset.sure) { await deleteArticle(id); toast('המאמר נמחק'); location.hash = '#/archive'; }
+      else { b.dataset.sure = '1'; b.textContent = 'בטוח? לחץ שוב למחיקה'; setTimeout(() => { if (b.isConnected) { delete b.dataset.sure; b.textContent = 'מחיקה'; } }, 4000); }
+    });
+    document.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', async () => { await navigator.clipboard.writeText(b.dataset.copy); toast('הועתק', 'ok'); }));
+    document.querySelectorAll('[data-restore]').forEach((b) => b.addEventListener('click', async () => {
+      const a = await getArticle(id); const i = Number(b.dataset.restore); const v = a.versions[i];
+      a.versions.splice(i, 1, { ...pick(a), at: a.updatedAt || a.createdAt });
+      Object.assign(a, pick(v), { updatedAt: Date.now() });
+      await putArticle(a); toast('הגרסה שוחזרה', 'ok'); render();
+    }));
+  }
+
+  if (page === 'settings') {
+    $('#save-settings').addEventListener('click', async () => {
+      settings.apiKey = $('#s-key').value.trim();
+      settings.time = $('#s-time').value || '10:00';
+      settings.model = $('#s-model').value;
+      settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
+      settings.skipHolidays = $('#s-hol').checked; settings.skipErev = $('#s-erev').checked;
+      settings.autoSave = $('#s-autosave').checked;
+      settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
+      await saveSettings();
+      toast('ההגדרות נשמרו', 'ok');
+      render();
+    });
+    $('#reset-prompt').addEventListener('click', () => ($('#s-prompt').value = DEFAULT_PROMPT));
+    $('#test-notif').addEventListener('click', async () => {
+      if (Notification.permission !== 'granted') await Notification.requestPermission();
+      notify('המאמר היומי מוכן! ✍️', 'זו בועת בדיקה. כך תיראה ההודעה כשהמאמר מוכן.');
+      render();
+    });
+    $('#pick-folder').addEventListener('click', async () => {
+      if (!window.showDirectoryPicker) { toast('הדפדפן לא תומך בבחירת תיקייה', 'err'); return; }
+      try { const dir = await window.showDirectoryPicker({ id: 'articles', mode: 'readwrite', startIn: 'documents' }); await kvSet('folder', dir); toast('התיקייה נבחרה', 'ok'); render(); } catch {}
+    });
+    $('#export').addEventListener('click', async () => {
+      const data = JSON.stringify({ app: 'article-writer', exportedAt: new Date().toISOString(), articles: await allArticles(), settings: { ...settings, apiKey: '' } }, null, 1);
+      const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+      const l = Object.assign(document.createElement('a'), { href: url, download: `גיבוי-מאמרים-${israelNow().dateKey}.json` }); l.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+    $('#import').addEventListener('change', async (e) => {
+      try {
+        const data = JSON.parse(await e.target.files[0].text());
+        for (const a of data.articles || []) if (a.id && a.title) await putArticle(a);
+        toast(`יובאו ${(data.articles || []).length} מאמרים`, 'ok'); render();
+      } catch { toast('קובץ הגיבוי לא תקין', 'err'); }
+    });
+  }
+}
+
+// ---------- התקנה ----------
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; $('#install').hidden = false; });
+window.addEventListener('appinstalled', () => { $('#install').hidden = true; toast('האפליקציה הותקנה', 'ok'); });
+
+async function init() {
+  await loadSettings();
+  if ('serviceWorker' in navigator) {
+    try { swReg = await navigator.serviceWorker.register('./sw.js'); } catch (e) { console.warn(e); }
+    navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.open) location.hash = '#/article/' + e.data.open; });
+  }
+  $('#install').addEventListener('click', async () => { if (installEvt) { installEvt.prompt(); installEvt = null; $('#install').hidden = true; } });
+  window.addEventListener('hashchange', render);
+  window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
+  const params = new URLSearchParams(location.search);
+  if (params.get('open')) location.hash = '#/article/' + params.get('open');
+  await render();
+  schedulerTick();
+  setInterval(schedulerTick, 30 * 1000);
+  setInterval(() => { if (!busy && (location.hash || '#/') === '#/') render(); }, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulerTick(); });
+}
+init();

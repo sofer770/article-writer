@@ -1,0 +1,18 @@
+{
+  "name": "כתיבת מאמרים - המרכז לבריאות טבעית",
+  "short_name": "כתיבת מאמרים",
+  "description": "מאמר SEO יומי אוטומטי בימים א'-ה' בשעה 10:00",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "dir": "rtl",
+  "lang": "he",
+  "background_color": "#f7f4ec",
+  "theme_color": "#2e5e3e",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
