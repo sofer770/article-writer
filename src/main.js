@@ -454,6 +454,14 @@ async function init() {
   await loadSettings();
   if ('serviceWorker' in navigator) {
     try { swReg = await navigator.serviceWorker.register('./sw.js'); } catch (e) { console.warn(e); }
+    // גרסה חדשה הותקנה: טוען אותה מיד, אבל לא באמצע כתיבה
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return;
+      const reload = () => (busy ? setTimeout(reload, 10000) : location.reload());
+      reload();
+    });
+    setInterval(() => swReg?.update().catch(() => {}), 30 * 60 * 1000);
     navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.open) location.hash = '#/article/' + e.data.open; });
   }
   $('#install').addEventListener('click', async () => { if (installEvt) { installEvt.prompt(); installEvt = null; $('#install').hidden = true; } });
