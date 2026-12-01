@@ -1,6 +1,6 @@
 import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from './db.js';
 import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
-import { writeArticle, friendlyError, DEFAULT_MODEL } from './generate.js';
+import { writeArticle, writeImagePrompt, friendlyError, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 
@@ -126,7 +126,7 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
     render();
   }
 }
-const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown });
+const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt });
 
 // ---------- תזמון ----------
 async function hasArticleFor(dateKey) {
@@ -246,6 +246,7 @@ async function viewArticle(id, mode) {
       <label>תיאור מטא <span class="muted small" id="meta-count"></span><textarea id="e-meta" rows="2">${esc(a.meta_description)}</textarea></label>
       <label>תגיות (מופרדות בפסיק)<input id="e-tags" value="${esc((a.tags || []).join(', '))}"></label>
       <label>מילות מפתח זנב ארוך (שורה לכל אחת)<textarea id="e-lt" rows="4">${esc((a.long_tail_keywords || []).join('\n'))}</textarea></label>
+      <label>תיאור תמונה ל-Gemini<textarea id="e-img" rows="4" dir="ltr">${esc(a.image_prompt || '')}</textarea></label>
       <label>גוף המאמר <span class="muted small">(## כותרת H2, ### כותרת H3, - בולט, **מודגש**)</span><textarea id="e-body" rows="24">${esc(a.body_markdown)}</textarea></label>
       <div class="actions"><button class="btn" id="save-edit">שמירה</button><a class="btn ghost" href="#/article/${a.id}">ביטול</a></div>
     </section>`;
@@ -273,6 +274,13 @@ async function viewArticle(id, mode) {
         ${seoRow('תגיות', (a.tags || []).join(', '))}
         ${seoRow('זנב ארוך', (a.long_tail_keywords || []).join(' · '))}
       </dl>
+    </details>
+    <details class="seo img" open>
+      <summary>תיאור תמונה ל-Gemini</summary>
+      ${a.image_prompt
+        ? `<p class="prompt" dir="ltr">${esc(a.image_prompt)}</p>
+      <div class="actions"><button class="btn small" id="img-gemini">העתקה ופתיחת Gemini</button><button class="btn small ghost" data-copy="${esc(a.image_prompt)}">העתקה בלבד</button><button class="link" id="img-new">תיאור אחר</button></div>`
+        : `<p class="muted small">למאמר הזה עוד אין תיאור תמונה.</p><div class="actions"><button class="btn small" id="img-new">יצירת תיאור תמונה</button></div>`}
     </details>
     <div class="body">${mdToHtml(a.body_markdown)}</div>
     ${a.versions?.length ? `<details class="versions"><summary>גרסאות קודמות (${a.versions.length})</summary><ul>${a.versions.map((v, i) => `<li><span>${esc(v.title)}</span> <button class="link" data-restore="${i}">שחזור גרסה זו</button></li>`).join('')}</ul></details>` : ''}
@@ -354,7 +362,7 @@ function bind(page, id, mode) {
         title: $('#e-title').value.trim(), main_keyword: $('#e-kw').value.trim(), meta_description: meta.value.trim(),
         tags: $('#e-tags').value.split(',').map((s) => s.trim()).filter(Boolean),
         long_tail_keywords: $('#e-lt').value.split('\n').map((s) => s.trim()).filter(Boolean),
-        body_markdown: $('#e-body').value, updatedAt: Date.now(),
+        body_markdown: $('#e-body').value, image_prompt: $('#e-img').value.trim(), updatedAt: Date.now(),
       });
       await putArticle(a);
       toast('נשמר', 'ok');
@@ -381,6 +389,22 @@ function bind(page, id, mode) {
       const b = $('#del');
       if (b.dataset.sure) { await deleteArticle(id); toast('המאמר נמחק'); location.hash = '#/archive'; }
       else { b.dataset.sure = '1'; b.textContent = 'בטוח? לחץ שוב למחיקה'; setTimeout(() => { if (b.isConnected) { delete b.dataset.sure; b.textContent = 'מחיקה'; } }, 4000); }
+    });
+    $('#img-gemini')?.addEventListener('click', async () => {
+      const a = await getArticle(id);
+      try { await navigator.clipboard.writeText(a.image_prompt); toast('התיאור הועתק. הדביקו אותו ב-Gemini (Ctrl+V)', 'ok'); } catch {}
+      window.open('https://gemini.google.com/app', '_blank', 'noopener');
+    });
+    $('#img-new')?.addEventListener('click', async () => {
+      if (!settings.apiKey) { toast('צריך להזין מפתח API בהגדרות', 'err'); return; }
+      const b = $('#img-new'); b.disabled = true; b.textContent = 'כותב תיאור...';
+      try {
+        const a = await getArticle(id);
+        a.image_prompt = await writeImagePrompt({ apiKey: settings.apiKey, model: settings.model, article: a });
+        a.updatedAt = Date.now();
+        await putArticle(a); toast('תיאור התמונה מוכן', 'ok');
+      } catch (e) { console.error(e); toast(friendlyError(e), 'err'); }
+      render();
     });
     document.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', async () => { await navigator.clipboard.writeText(b.dataset.copy); toast('הועתק', 'ok'); }));
     document.querySelectorAll('[data-restore]').forEach((b) => b.addEventListener('click', async () => {

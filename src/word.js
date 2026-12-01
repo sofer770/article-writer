@@ -46,6 +46,10 @@ export async function articleToDocx(a) {
     para([...runs('תגיות: ', { bold: true }), ...runs((a.tags || []).join(', '))]),
     para(runs('מילות מפתח זנב ארוך:', { bold: true })),
     ...(a.long_tail_keywords || []).map((k) => para(runs(k), { numbering: { reference: 'bul', level: 0 } })),
+    ...(a.image_prompt ? [
+      para(runs('תיאור תמונה ל-Gemini', { bold: true }), { spacing: { before: 240 } }),
+      new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: a.image_prompt, font: FONT })] }),
+    ] : []),
   ];
 
   const indent = { left: 0, right: 720, hanging: 360 };
