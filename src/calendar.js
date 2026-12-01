@@ -58,9 +58,28 @@ export function holidayName(dateKey, includeErev) {
   return null;
 }
 
+// מספר לאותיות עבריות: 21 -> כ״א, 787 -> תשפ״ז
+function gematria(n) {
+  const ones = ['', 'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ז', 'ח', 'ט'];
+  const tens = ['', 'י', 'כ', 'ל', 'מ', 'נ', 'ס', 'ע', 'פ', 'צ'];
+  const hundreds = ['', 'ק', 'ר', 'ש', 'ת'];
+  let out = '';
+  n = n % 1000;
+  while (n >= 400) { out += 'ת'; n -= 400; }
+  if (n >= 100) { out += hundreds[Math.floor(n / 100)]; n %= 100; }
+  if (n === 15) out += 'טו';
+  else if (n === 16) out += 'טז';
+  else { out += tens[Math.floor(n / 10)] + ones[n % 10]; }
+  return out.length === 1 ? out + '׳' : out.slice(0, -1) + '״' + out.slice(-1);
+}
+
 export function hebrewDateLabel(dateKey) {
-  return new Intl.DateTimeFormat('he-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'long' })
-    .format(new Date(dateKey + 'T12:00:00Z'));
+  const d = new Date(dateKey + 'T12:00:00Z');
+  const p = Object.fromEntries(new Intl.DateTimeFormat('he-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' })
+    .formatToParts(d).map((x) => [x.type, x.value]));
+  const num = Object.fromEntries(new Intl.DateTimeFormat('en-u-ca-hebrew-nu-latn', { timeZone: 'UTC', day: 'numeric', year: 'numeric' })
+    .formatToParts(d).map((x) => [x.type, x.value]));
+  return `${gematria(Number(num.day))} ב${p.month.replace(/^ב/, '')} ${gematria(Number(num.year))}`;
 }
 
 export const DAY_NAMES = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
