@@ -133,6 +133,7 @@ async function hasArticleFor(dateKey) {
   return (await allArticles()).some((a) => a.date === dateKey);
 }
 async function schedulerTick() {
+  await loadSettings();
   if (busy || !settings.apiKey) return;
   const now = israelNow();
   if (now.minutes < timeMinutes()) return;
@@ -183,6 +184,7 @@ function busyCard() {
 }
 
 async function viewHome() {
+  await loadSettings();
   const now = israelNow();
   const list = await allArticles();
   const today = list.find((a) => a.date === now.dateKey);
@@ -390,6 +392,21 @@ function bind(page, id, mode) {
   }
 
   if (page === 'settings') {
+    const collect = async (showToast) => {
+      settings.apiKey = $('#s-key').value.trim();
+      settings.time = $('#s-time').value || '10:00';
+      settings.model = $('#s-model').value;
+      settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
+      settings.skipHolidays = $('#s-hol').checked; settings.skipErev = $('#s-erev').checked;
+      settings.autoSave = $('#s-autosave').checked;
+      settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
+      await saveSettings();
+      if (showToast) toast(showToast, 'ok');
+    };
+    // שמירה אוטומטית של כל שינוי, בלי צורך ללחוץ על כפתור
+    let keyTimer;
+    $('#s-key').addEventListener('input', () => { clearTimeout(keyTimer); keyTimer = setTimeout(() => collect($('#s-key').value.trim() ? 'המפתח נשמר ✓' : null).then(schedulerTick), 600); });
+    document.querySelectorAll('.settings input:not(#s-key), .settings select, .settings textarea').forEach((el) => el.addEventListener('change', () => collect('נשמר ✓')));
     $('#save-settings').addEventListener('click', async () => {
       settings.apiKey = $('#s-key').value.trim();
       settings.time = $('#s-time').value || '10:00';
