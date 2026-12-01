@@ -99,3 +99,4 @@ legend { font-weight: 700; padding: 0 6px; }
   .grid2 { grid-template-columns: 1fr; }
   .article h1 { font-size: 1.6rem; }
 }
+.seo.img .prompt { margin: 8px 0; text-align: left; font-size: .95em; line-height: 1.55; white-space: pre-wrap; }
