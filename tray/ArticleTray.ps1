@@ -63,7 +63,6 @@ $miOpen.add_Click({ Open-App })
 $miExit = $menu.Items.Add('הסתר את האייקון עד ההפעלה הבאה')
 $miExit.add_Click({ $tray.Visible = $false; $timer.Stop(); [System.Windows.Forms.Application]::Exit() })
 $tray.ContextMenuStrip = $menu
-$tray.add_MouseDoubleClick({ Open-App })
 $tray.add_MouseClick({ param($s, $e) if ($e.Button -eq 'Left') { Open-App } })
 
 # בדיקה כל דקה: יום א'-ה', אחרי 10:00, פעם אחת ביום
