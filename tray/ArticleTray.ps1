@@ -32,7 +32,7 @@ function Get-AppArgs {
     foreach ($f in Get-ChildItem -Path $pl -Filter '*.lnk' -ErrorAction SilentlyContinue) {
       try { $l = $shell.CreateShortcut($f.FullName) } catch { continue }
       if ($l.Arguments -match '--app-id=') {
-        if ($f.BaseName -like "*$AppTitle*" -or $l.Arguments -match 'ldndfgjflpdmhlhoffdocfbhdbbebjke') { return $l.Arguments }
+        if ($f.BaseName -like "*$AppTitle*") { return $l.Arguments }
       }
     }
   }

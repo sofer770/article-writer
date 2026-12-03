@@ -2,7 +2,7 @@
   "name": "כתיבת מאמרים - המרכז לבריאות טבעית",
   "short_name": "כתיבת מאמרים",
   "description": "מאמר SEO יומי אוטומטי בימים א'-ה' בשעה 10:00",
-  "id": "./",
+  "id": "/article-writer/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
