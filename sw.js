@@ -1,11 +1,12 @@
-const CACHE = 'article-writer-v6';
+const CACHE = 'article-writer-v7';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
+// מוחק רק מטמונים ישנים של האפליקציה הזו. אפליקציות אחרות באותה כתובת (sofer770.github.io) משתפות את אותו אחסון.
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith('article-writer-') && k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 // קבצי האפליקציה: קודם מהרשת (כדי לקבל עדכונים), ובלי רשת מהמטמון
