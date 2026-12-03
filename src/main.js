@@ -463,6 +463,7 @@ function bind(page, id, mode) {
       try {
         const data = JSON.parse(await e.target.files[0].text());
         for (const a of data.articles || []) if (a.id && a.title) await putArticle(a);
+        if (data.app === 'article-writer' && data.settings) { settings = { ...DEFAULTS, ...data.settings, apiKey: settings.apiKey || '' }; await saveSettings(); }
         toast(`יובאו ${(data.articles || []).length} מאמרים`, 'ok'); render();
       } catch { toast('קובץ הגיבוי לא תקין', 'err'); }
     });
@@ -476,6 +477,8 @@ window.addEventListener('appinstalled', () => { $('#install').hidden = true; toa
 
 async function init() {
   await loadSettings();
+  // מבקש מ-Chrome לא למחוק את הארכיון לבד כשחסר מקום בדיסק
+  navigator.storage?.persist?.().catch(() => {});
   if ('serviceWorker' in navigator) {
     try { swReg = await navigator.serviceWorker.register('./sw.js'); } catch (e) { console.warn(e); }
     // גרסה חדשה הותקנה: טוען אותה מיד, אבל לא באמצע כתיבה
