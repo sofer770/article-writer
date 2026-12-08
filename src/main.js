@@ -1,6 +1,6 @@
 import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from './db.js';
 import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
-import { writeArticle, writeImagePrompt, friendlyError, DEFAULT_MODEL } from './generate.js';
+import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 
@@ -8,7 +8,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const DEFAULTS = {
-  apiKey: '', model: DEFAULT_MODEL, time: '10:00', days: [0, 1, 2, 3, 4],
+  apiKey: '', workspaceId: '', model: DEFAULT_MODEL, time: '10:00', days: [0, 1, 2, 3, 4],
   skipHolidays: true, skipErev: false, basePrompt: DEFAULT_PROMPT, autoSave: true,
 };
 let settings = { ...DEFAULTS };
@@ -92,7 +92,7 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
   try {
     const prev = rewriteOf ? await getArticle(rewriteOf) : null;
     const res = await writeArticle({
-      apiKey: settings.apiKey, model: settings.model, basePrompt: settings.basePrompt,
+      apiKey: settings.apiKey, workspaceId: settings.workspaceId, model: settings.model, basePrompt: settings.basePrompt,
       history: await historyForPrompt(rewriteOf), dateKey: prev?.date || dateKey,
       previous: prev && pick(prev), feedback, signal: abort.signal,
       onProgress: (c) => { busy.chars = c; updateProgress(); },
@@ -295,7 +295,12 @@ async function viewSettings() {
     <h2>הגדרות</h2>
     <label>מפתח API של Claude
       <input id="s-key" type="password" value="${esc(settings.apiKey)}" placeholder="sk-ant-..." autocomplete="off" spellcheck="false">
-      <span class="muted small">נשמר רק במחשב הזה. יוצרים מפתח ב-<a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>.</span>
+      <span class="muted small">נשמר רק במחשב הזה. יוצרים מפתח ב-<a href="https://platform.claude.com/keys/api-keys" target="_blank" rel="noopener">platform.claude.com</a>. כשיוצרים מפתח, בחרו בתוקף (Expiration) "Never", אחרת הוא יפסיק לעבוד אחרי כמה ימים.</span>
+    </label>
+    <div class="key-test"><button type="button" class="btn ghost small" id="s-test">בדיקת מפתח</button> <span id="s-test-out" class="small"></span></div>
+    <label>מזהה סביבת עבודה (Workspace ID), לא חובה
+      <input id="s-ws" value="${esc(settings.workspaceId || '')}" placeholder="wrkspc_..." autocomplete="off" spellcheck="false" dir="ltr">
+      <span class="muted small">צריך רק אם השרת מבקש אותו (מפתח שמוגדר לכל הארגון). נמצא בעמוד Workspaces ב-Console.</span>
     </label>
     <div class="grid2">
       <label>שעת כתיבה<input id="s-time" type="time" value="${esc(settings.time)}"></label>
@@ -400,7 +405,7 @@ function bind(page, id, mode) {
       const b = $('#img-new'); b.disabled = true; b.textContent = 'כותב תיאור...';
       try {
         const a = await getArticle(id);
-        a.image_prompt = await writeImagePrompt({ apiKey: settings.apiKey, model: settings.model, article: a });
+        a.image_prompt = await writeImagePrompt({ apiKey: settings.apiKey, workspaceId: settings.workspaceId, model: settings.model, article: a });
         a.updatedAt = Date.now();
         await putArticle(a); toast('תיאור התמונה מוכן', 'ok');
       } catch (e) { console.error(e); toast(friendlyError(e), 'err'); }
@@ -417,7 +422,7 @@ function bind(page, id, mode) {
 
   if (page === 'settings') {
     const collect = async (showToast) => {
-      settings.apiKey = $('#s-key').value.trim();
+      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = $('#s-ws').value.trim();
       settings.time = $('#s-time').value || '10:00';
       settings.model = $('#s-model').value;
       settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
@@ -428,11 +433,21 @@ function bind(page, id, mode) {
       if (showToast) toast(showToast, 'ok');
     };
     // שמירה אוטומטית של כל שינוי, בלי צורך ללחוץ על כפתור
+    $('#s-test').addEventListener('click', async () => {
+      const out = $('#s-test-out');
+      const key = cleanKey($('#s-key').value);
+      if (!key) { out.textContent = 'צריך להזין מפתח'; return; }
+      out.textContent = 'בודק...'; out.className = 'small muted';
+      try {
+        await testKey({ apiKey: key, workspaceId: $('#s-ws').value.trim() });
+        out.textContent = 'המפתח עובד ✓'; out.className = 'small ok';
+      } catch (e) { console.error(e); out.textContent = friendlyError(e); out.className = 'small err'; }
+    });
     let keyTimer;
     $('#s-key').addEventListener('input', () => { clearTimeout(keyTimer); keyTimer = setTimeout(() => collect($('#s-key').value.trim() ? 'המפתח נשמר ✓' : null).then(schedulerTick), 600); });
     document.querySelectorAll('.settings input:not(#s-key), .settings select, .settings textarea').forEach((el) => el.addEventListener('change', () => collect('נשמר ✓')));
     $('#save-settings').addEventListener('click', async () => {
-      settings.apiKey = $('#s-key').value.trim();
+      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = $('#s-ws').value.trim();
       settings.time = $('#s-time').value || '10:00';
       settings.model = $('#s-model').value;
       settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));

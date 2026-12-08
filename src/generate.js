@@ -74,8 +74,29 @@ function tidy(obj) {
  * כותב מאמר. previous + feedback => כתיבה מחדש.
  * onProgress(chars) נקרא בזמן הכתיבה.
  */
-export async function writeArticle({ apiKey, model, basePrompt, history, dateKey, previous, feedback, onProgress, signal }) {
-  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 3 });
+/** מנקה מפתח שהודבק: רווחים, שורות ותווים נסתרים (למשל סימני כיוון RTL) */
+export function cleanKey(k) {
+  return String(k || '').replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff"'`]/g, '');
+}
+
+function makeClient(apiKey, workspaceId) {
+  const ws = String(workspaceId || '').trim();
+  return new Anthropic({
+    apiKey: cleanKey(apiKey),
+    dangerouslyAllowBrowser: true,
+    maxRetries: 3,
+    defaultHeaders: ws ? { 'anthropic-workspace-id': ws } : undefined,
+  });
+}
+
+/** בדיקת מפתח בלי עלות: רשימת מודלים */
+export async function testKey({ apiKey, workspaceId }) {
+  const client = makeClient(apiKey, workspaceId);
+  await client.models.list({ limit: 1 });
+}
+
+export async function writeArticle({ apiKey, workspaceId, model, basePrompt, history, dateKey, previous, feedback, onProgress, signal }) {
+  const client = makeClient(apiKey, workspaceId);
 
   const messages = [{ role: 'user', content: userPrompt(basePrompt, history, dateKey) }];
   if (previous) {
@@ -114,8 +135,8 @@ export async function writeArticle({ apiKey, model, basePrompt, history, dateKey
 }
 
 /** תיאור תמונה למאמר קיים שנכתב לפני שהיה שדה כזה */
-export async function writeImagePrompt({ apiKey, model, article, signal }) {
-  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 3 });
+export async function writeImagePrompt({ apiKey, workspaceId, model, article, signal }) {
+  const client = makeClient(apiKey, workspaceId);
   const msg = await client.beta.messages.create(
     {
       model: model || DEFAULT_MODEL,
@@ -133,16 +154,26 @@ export async function writeImagePrompt({ apiKey, model, article, signal }) {
   return clean(text);
 }
 
+function apiDetail(e) {
+  const body = e?.error;
+  const m = body?.error?.message || body?.message || String(e?.message || '').replace(/^\d{3}\s*/, '');
+  const id = e?.requestID || body?.request_id;
+  return `${e?.status ? `[${e.status}] ` : ''}${m}${id ? ` (מזהה בקשה: ${id})` : ''}`;
+}
+
 export function friendlyError(e) {
-  if (e instanceof Anthropic.AuthenticationError) return 'מפתח ה-API שגוי או לא פעיל. בדוק אותו בהגדרות.';
-  if (e instanceof Anthropic.PermissionDeniedError) return 'למפתח אין הרשאה. בדוק את החשבון ב-console.anthropic.com.';
-  if (e instanceof Anthropic.RateLimitError) return 'יותר מדי בקשות כרגע. ננסה שוב בעוד כמה דקות.';
-  if (e instanceof Anthropic.BadRequestError) {
-    const m = String(e.message || '');
-    if (/credit|balance|billing/i.test(m)) return 'נגמר הקרדיט בחשבון Anthropic. יש לטעון קרדיט ב-console.anthropic.com.';
-    return 'הבקשה נדחתה: ' + m;
-  }
   if (e instanceof Anthropic.APIConnectionError) return 'אין חיבור לאינטרנט או לשרת. ננסה שוב בקרוב.';
-  if (e instanceof Anthropic.APIError) return 'שגיאה בשרת (' + (e.status || '') + '). ננסה שוב בקרוב.';
-  return e?.message || String(e);
+  if (!(e instanceof Anthropic.APIError)) return e?.message || String(e);
+  const d = apiDetail(e);
+  const m = d.toLowerCase();
+  if (e instanceof Anthropic.AuthenticationError) {
+    if (/expire/.test(m)) return `תוקף המפתח פג. צרו מפתח חדש ב-platform.claude.com ובחרו "Never" בתוקף. תשובת השרת: ${d}`;
+    if (/workspace/.test(m)) return `המפתח צריך מזהה סביבת עבודה (Workspace ID) בהגדרות. תשובת השרת: ${d}`;
+    return `השרת דחה את המפתח. הסיבה הנפוצה: תוקף המפתח פג (בודקים בעמודת התוקף ב-Console) או שהמפתח לא הועתק במלואו. תשובת השרת: ${d}`;
+  }
+  if (e instanceof Anthropic.PermissionDeniedError) return `למפתח אין הרשאה. תשובת השרת: ${d}`;
+  if (e instanceof Anthropic.RateLimitError) return `יותר מדי בקשות כרגע. ננסה שוב בעוד כמה דקות. תשובת השרת: ${d}`;
+  if (/credit|balance|billing/.test(m)) return `נגמר הקרדיט בחשבון. תשובת השרת: ${d}`;
+  if (e instanceof Anthropic.BadRequestError) return `הבקשה נדחתה: ${d}`;
+  return `שגיאה מהשרת: ${d}`;
 }
