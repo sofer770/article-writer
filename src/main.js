@@ -3,6 +3,7 @@ import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } 
 import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
+import { DEFAULT_TOPICS } from './topics.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -10,6 +11,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const DEFAULTS = {
   apiKey: '', workspaceId: '', model: DEFAULT_MODEL, time: '10:00', days: [0, 1, 2, 3, 4],
   skipHolidays: true, skipErev: false, basePrompt: DEFAULT_PROMPT, autoSave: true,
+  topics: DEFAULT_TOPICS, usedTopics: [],
 };
 let settings = { ...DEFAULTS };
 let busy = null; // { label, chars, abort }
@@ -91,9 +93,10 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
   render();
   try {
     const prev = rewriteOf ? await getArticle(rewriteOf) : null;
+    const topic = prev ? undefined : nextTopic();
     const res = await writeArticle({
       apiKey: settings.apiKey, workspaceId: settings.workspaceId, model: settings.model, basePrompt: settings.basePrompt,
-      history: await historyForPrompt(rewriteOf), dateKey: prev?.date || dateKey,
+      history: await historyForPrompt(rewriteOf), dateKey: prev?.date || dateKey, topic,
       previous: prev && pick(prev), feedback, signal: abort.signal,
       onProgress: (c) => { busy.chars = c; updateProgress(); },
     });
@@ -101,9 +104,10 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
     if (prev) {
       a = { ...prev, ...pick(res), versions: [...(prev.versions || []), { ...pick(prev), at: prev.updatedAt || prev.createdAt }], updatedAt: Date.now(), model: res.model };
     } else {
-      a = { id: crypto.randomUUID(), date: dateKey, createdAt: Date.now(), auto: !!auto, model: res.model, ...pick(res) };
+      a = { id: crypto.randomUUID(), date: dateKey, createdAt: Date.now(), auto: !!auto, model: res.model, ...pick(res), ...(topic ? { listTopic: topic } : {}) };
     }
     await putArticle(a);
+    if (topic) await markTopicUsed(topic, dateKey);
     if (settings.autoSave) { try { await saveToFolder(a, !auto); } catch (e) { console.warn(e); } }
     busy = null;
     notify(prev ? 'הגרסה החדשה מוכנה' : 'המאמר היומי מוכן! ✍️', a.title, a.id);
@@ -126,6 +130,16 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
     render();
   }
 }
+// ---------- רשימת נושאים ----------
+const nextTopic = () => (settings.topics || []).map((t) => String(t).trim()).find(Boolean);
+async function markTopicUsed(topic, dateKey) {
+  await loadSettings(); // אולי הרשימה נערכה בזמן הכתיבה
+  settings.topics = (settings.topics || []).filter((t) => String(t).trim() !== topic);
+  settings.usedTopics = [...(settings.usedTopics || []), { t: topic, date: dateKey }];
+  await saveSettings();
+}
+const parseTopics = (txt) => txt.split('\n').map((l) => l.replace(/^\s*(\d+[.)]|[-*•])\s*/, '').trim()).filter(Boolean);
+
 const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt });
 
 // ---------- תזמון ----------
@@ -209,6 +223,7 @@ async function viewHome() {
         <h2>${today ? 'המאמר של היום מוכן' : 'המאמר של היום עוד לא נכתב'}</h2>
         ${holidayNote}
         <p class="muted">המאמר האוטומטי הבא: <strong>${esc(next || 'לא מתוכנן')}</strong></p>
+        <p class="muted">הנושא הבא: <strong>${esc(nextTopic() || 'האפליקציה תבחר לבד')}</strong> · <a href="#/settings">לרשימת הנושאים</a></p>
       </div>
       <div class="actions">
         ${today ? `<a class="btn" href="#/article/${today.id}">לקריאת המאמר</a>` : ''}
@@ -322,6 +337,12 @@ async function viewSettings() {
       <p class="muted small">מצב: ${notif}</p>
       <div class="actions"><button class="btn ghost" id="perm">אפשר התראות</button><button class="btn ghost" id="test-notif">בועת בדיקה</button></div>
     </fieldset>
+    <fieldset id="topics"><legend>רשימת נושאים (${(settings.topics || []).length} ממתינים)</legend>
+      <p class="muted small">נושא אחד בכל שורה. כל מאמר חדש נכתב על הנושא הראשון ברשימה, ואחרי שהוא נכתב הנושא עובר ל"כבר נכתבו". אפשר להוסיף, למחוק ולשנות סדר. כשהרשימה ריקה, האפליקציה בוחרת נושא לבד.</p>
+      <textarea id="s-topics" rows="12">${esc((settings.topics || []).join('\n'))}</textarea>
+      <div class="actions"><button type="button" class="btn ghost small" id="reset-topics">החזרת הנושאים המקוריים שעוד לא נכתבו</button></div>
+      ${(settings.usedTopics || []).length ? `<details><summary class="small">כבר נכתבו (${settings.usedTopics.length})</summary><ul class="small">${settings.usedTopics.slice().reverse().map((u) => `<li>${esc(u.t)} <span class="muted">(${esc(fmtDate(u.date))})</span></li>`).join('')}</ul></details>` : ''}
+    </fieldset>
     <label>פרומפט בסיס לכל המאמרים
       <textarea id="s-prompt" rows="18">${esc(settings.basePrompt)}</textarea>
       <span class="muted small">הסימון "[   ]" יוחלף בנושא שהאפליקציה בוחרת. <button class="link" id="reset-prompt">שחזור הפרומפט המקורי</button></span>
@@ -429,6 +450,7 @@ function bind(page, id, mode) {
       settings.skipHolidays = $('#s-hol').checked; settings.skipErev = $('#s-erev').checked;
       settings.autoSave = $('#s-autosave').checked;
       settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
+      settings.topics = parseTopics($('#s-topics').value);
       await saveSettings();
       if (showToast) toast(showToast, 'ok');
     };
@@ -454,9 +476,18 @@ function bind(page, id, mode) {
       settings.skipHolidays = $('#s-hol').checked; settings.skipErev = $('#s-erev').checked;
       settings.autoSave = $('#s-autosave').checked;
       settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
+      settings.topics = parseTopics($('#s-topics').value);
       await saveSettings();
       toast('ההגדרות נשמרו', 'ok');
       render();
+    });
+    $('#reset-topics').addEventListener('click', async () => {
+      const used = new Set((settings.usedTopics || []).map((u) => u.t));
+      const cur = parseTopics($('#s-topics').value);
+      const add = DEFAULT_TOPICS.filter((t) => !used.has(t) && !cur.includes(t));
+      $('#s-topics').value = [...cur, ...add].join('\n');
+      settings.topics = [...cur, ...add]; await saveSettings();
+      toast(add.length ? `נוספו ${add.length} נושאים` : 'כל הנושאים המקוריים כבר ברשימה', 'ok');
     });
     $('#reset-prompt').addEventListener('click', () => ($('#s-prompt').value = DEFAULT_PROMPT));
     $('#test-notif').addEventListener('click', async () => {

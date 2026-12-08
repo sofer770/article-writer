@@ -33,13 +33,16 @@ const IMAGE_RULES = [
   'אם יש אנשים: אנשים רגילים ואמיתיים, לבוש צנוע, בלי פנים מעוותות או ידיים לא טבעיות.',
 ].join(' ');
 
-function systemPrompt() {
+function systemPrompt(topic) {
   return [
     'אתה כותב את המאמר היומי של "המרכז לבריאות טבעית" (el-habriut.co.il).',
     'המאמר נכתב אוטומטית על ידי אפליקציה, ואין מי שיאשר שלבים בזמן הכתיבה. לכן:',
     '- כתוב את המאמר המלא והסופי בבת אחת. התעלם מכל הוראה לעבוד בשלבים או לחכות לאישור.',
-    '- בחר בעצמך נושא אחד לפי גישת הבריאות הטבעית ההוליסטית, שמתאים לקהל היעד ולעונה הנוכחית.',
-    '- אסור לחזור על נושא שכבר נכתב, וגם לא על נושא קרוב מדי אליו (ראה רשימה). חפש זווית חדשה באמת.',
+    ...(topic
+      ? [`- נושא המאמר נקבע מראש: "${topic}". כתוב בדיוק עליו, והתאם את הדוגמאות לעונה הנוכחית אם זה טבעי.`,
+         '- אם הנושא קרוב למאמר שכבר נכתב (ראה רשימה), מצא זווית שונה באמת ואל תחזור על אותם דברים.']
+      : ['- בחר בעצמך נושא אחד לפי גישת הבריאות הטבעית ההוליסטית, שמתאים לקהל היעד ולעונה הנוכחית.',
+         '- אסור לחזור על נושא שכבר נכתב, וגם לא על נושא קרוב מדי אליו (ראה רשימה). חפש זווית חדשה באמת.']),
     '- גוף המאמר (body_markdown) כולל את הפתיח, כל כותרות ה-H2 וה-H3, שאלות נפוצות (FAQ) וסיום עם הנעה לפעולה. אל תכלול בו את הכותרת הראשית ואת נתוני ה-SEO, הם בשדות נפרדים.',
     '- חובה: כתוב בשפה פשוטה וקלה להבנה, בשפת דיבור, ופנה לקוראים בגוף שני רבים (אתם, שלכם, תנסו) לאורך כל המאמר. הימנע ממונחים מקצועיים כבדים, ואם חייבים מונח, הסבר אותו במילים פשוטות.',
     '- לעולם אל תשתמש במקף ארוך (—) או בינוני (–). השתמש רק במקף רגיל (-).',
@@ -48,8 +51,8 @@ function systemPrompt() {
   ].join('\n');
 }
 
-function userPrompt(basePrompt, history, dateKey) {
-  const prompt = basePrompt.replace(/\[\s*\]/g, '[נושא שתבחר בעצמך]');
+function userPrompt(basePrompt, history, dateKey, topic) {
+  const prompt = basePrompt.replace(/\[\s*\]/g, topic || '[נושא שתבחר בעצמך]');
   const past = history.length
     ? history.map((a) => `- ${a.title}${a.main_keyword ? ` (${a.main_keyword})` : ''}`).join('\n')
     : '(עדיין לא נכתבו מאמרים)';
@@ -95,10 +98,10 @@ export async function testKey({ apiKey, workspaceId }) {
   await client.models.list({ limit: 1 });
 }
 
-export async function writeArticle({ apiKey, workspaceId, model, basePrompt, history, dateKey, previous, feedback, onProgress, signal }) {
+export async function writeArticle({ apiKey, workspaceId, model, basePrompt, history, dateKey, topic, previous, feedback, onProgress, signal }) {
   const client = makeClient(apiKey, workspaceId);
 
-  const messages = [{ role: 'user', content: userPrompt(basePrompt, history, dateKey) }];
+  const messages = [{ role: 'user', content: userPrompt(basePrompt, history, dateKey, topic) }];
   if (previous) {
     messages.push({ role: 'assistant', content: JSON.stringify(previous) });
     messages.push({
@@ -115,7 +118,7 @@ export async function writeArticle({ apiKey, workspaceId, model, basePrompt, his
       max_tokens: 32000,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: systemPrompt(),
+      system: systemPrompt(topic),
       output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
       messages,
     },
