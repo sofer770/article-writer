@@ -547,5 +547,10 @@ async function init() {
   setInterval(schedulerTick, 30 * 1000);
   setInterval(() => { if (!busy && (location.hash || '#/') === '#/') render(); }, 5 * 60 * 1000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulerTick(); });
+  // כשהחלון חוזר לפעול (אחרי שינה של המחשב, הקפאה של Chrome או פתיחה מהמשימה המתוזמנת) בודקים מיד
+  window.addEventListener('focus', () => schedulerTick());
+  window.addEventListener('pageshow', () => schedulerTick());
+  document.addEventListener('resume', () => schedulerTick());
+  if ('launchQueue' in window) window.launchQueue.setConsumer(() => schedulerTick());
 }
 init();
