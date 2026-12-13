@@ -518,7 +518,8 @@ function bind(page, id, mode) {
 
 // ---------- התקנה ----------
 let installEvt = null;
-window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; $('#install').hidden = false; });
+const standalone = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: window-controls-overlay)').matches;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (!standalone()) $('#install').hidden = false; });
 window.addEventListener('appinstalled', () => { $('#install').hidden = true; toast('האפליקציה הותקנה', 'ok'); });
 
 async function init() {
@@ -537,7 +538,16 @@ async function init() {
     setInterval(() => swReg?.update().catch(() => {}), 30 * 60 * 1000);
     navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.open) location.hash = '#/article/' + e.data.open; });
   }
-  $('#install').addEventListener('click', async () => { if (installEvt) { installEvt.prompt(); installEvt = null; $('#install').hidden = true; } });
+  $('#install').addEventListener('click', async () => {
+    const help = 'אם לא נפתח חלון התקנה: בתפריט ⋮ של Chrome בוחרים "העברה, שמירה ושיתוף" ואז "התקנת הדף כאפליקציה".';
+    if (!installEvt) { toast(help); return; }
+    try {
+      const evt = installEvt; installEvt = null;
+      await evt.prompt();
+      const r = await evt.userChoice;
+      if (r?.outcome === 'accepted') $('#install').hidden = true;
+    } catch (e) { console.warn(e); toast(help); }
+  });
   window.addEventListener('hashchange', render);
   window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
   const params = new URLSearchParams(location.search);
