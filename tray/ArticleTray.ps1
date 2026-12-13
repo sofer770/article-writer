@@ -50,11 +50,39 @@ function Get-AppProfile($appId) {
   return $null
 }
 
+# קיצורי הדרך ש-Chrome יוצר לאפליקציות מותקנות (תפריט התחל ושולחן העבודה)
+function Get-AppShortcuts {
+  $shell = New-Object -ComObject WScript.Shell
+  $places = @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chrome Apps", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", [Environment]::GetFolderPath('Desktop'))
+  $out = @()
+  foreach ($pl in $places) {
+    if (-not (Test-Path $pl)) { continue }
+    foreach ($f in Get-ChildItem -Path $pl -Filter '*.lnk' -ErrorAction SilentlyContinue) {
+      try { $l = $shell.CreateShortcut($f.FullName) } catch { continue }
+      if ($l.Arguments -match '--app-id=([a-p]{32})') {
+        $out += [pscustomobject]@{ Name = $f.BaseName; Args = $l.Arguments; Id = $Matches[1]; Time = $f.LastWriteTime }
+      }
+    }
+  }
+  return $out
+}
+
 function Get-AppArgs {
   $appId = Get-AppId
   $prof = Get-AppProfile $appId
   if ($prof) { return "--profile-directory=""$prof"" --app-id=$appId" }
-  # האפליקציה לא מותקנת: פותח את האתר בחלון אפליקציה. הכתיבה עובדת גם כך.
+  $links = @(Get-AppShortcuts)
+  $hit = $links | Where-Object { $_.Id -eq $appId } | Select-Object -First 1
+  if (-not $hit) { $hit = $links | Where-Object { $_.Name -like "*$AppTitle*" } | Sort-Object Time -Descending | Select-Object -First 1 }
+  if ($hit) { return $hit.Args }
+  # לא נמצאה אפליקציה מותקנת: רושם מה כן נמצא, כדי שנוכל לבדוק
+  Write-Log ("not found. id=$appId shortcuts: " + (($links | ForEach-Object { "[$($_.Name) | $($_.Args)]" }) -join ' '))
+  $root = "$env:LOCALAPPDATA\Google\Chrome\User Data"
+  foreach ($p in Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue) {
+    $mr = Join-Path $p.FullName 'Web Applications\Manifest Resources'
+    if (Test-Path $mr) { Write-Log ("profile $($p.Name) apps: " + ((Get-ChildItem $mr -Directory | ForEach-Object Name) -join ' ')) }
+  }
+  # פותח את האתר בחלון אפליקציה. הכתיבה עובדת גם כך.
   return "--app=$AppUrl"
 }
 
