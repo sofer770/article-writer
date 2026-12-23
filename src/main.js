@@ -1,6 +1,6 @@
 import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from './db.js';
 import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
-import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, cleanWorkspaceId, DEFAULT_MODEL } from './generate.js';
+import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, isApiKey, cleanWorkspaceId, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 import { DEFAULT_TOPICS } from './topics.js';
@@ -374,7 +374,8 @@ async function viewSettings() {
   return `<section class="card settings">
     <h2>הגדרות</h2>
     <label>מפתח API של Claude
-      <input id="s-key" type="password" value="${esc(settings.apiKey)}" placeholder="sk-ant-..." autocomplete="off" spellcheck="false">
+      <input id="s-key" class="secret" type="text" value="${esc(settings.apiKey)}" placeholder="sk-ant-..." autocomplete="off" spellcheck="false">
+      <span class="small err" id="s-key-err" hidden>הערך לא נשמר. מפתח תקין מתחיל ב-sk-ant-. המפתח הקודם נשאר.</span>
       <span class="muted small">נשמר רק במחשב הזה. יוצרים מפתח ב-<a href="https://platform.claude.com/keys/api-keys" target="_blank" rel="noopener">platform.claude.com</a>. כשיוצרים מפתח, בחרו בתוקף (Expiration) "Never", אחרת הוא יפסיק לעבוד אחרי כמה ימים.</span>
     </label>
     <div class="key-test"><button type="button" class="btn ghost small" id="s-test">בדיקת מפתח</button> <span id="s-test-out" class="small"></span></div>
@@ -519,9 +520,15 @@ function bind(page, id, mode) {
       $('#s-ws-err').hidden = ok;
       return { ok, id: ok ? id : settings.workspaceId };
     };
+    // השדה הוא טקסט מוסתר ולא type="password", כדי שמנהל הסיסמאות של Chrome לא ימלא אותו. ערך שאינו מפתח לא מחליף מפתח שמור.
+    const readKey = () => {
+      const key = cleanKey($('#s-key').value); const ok = !key || isApiKey(key);
+      $('#s-key-err').hidden = ok;
+      return { ok, key: ok ? key : settings.apiKey };
+    };
     const collect = async (showToast) => {
-      const ws = readWorkspace();
-      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = ws.id;
+      const ws = readWorkspace(); const k = readKey();
+      settings.apiKey = k.key; settings.workspaceId = ws.id;
       settings.time = $('#s-time').value || '10:00';
       settings.model = $('#s-model').value;
       settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
@@ -530,14 +537,16 @@ function bind(page, id, mode) {
       settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
       settings.topics = parseTopics($('#s-topics').value);
       await saveSettings();
-      if (!ws.ok) toast('מזהה סביבת העבודה לא תקין ולא נשמר', 'err');
+      if (!k.ok) toast('מפתח ה-API לא תקין ולא נשמר', 'err');
+      else if (!ws.ok) toast('מזהה סביבת העבודה לא תקין ולא נשמר', 'err');
       else if (showToast) toast(showToast, 'ok');
-      return ws.ok;
+      return ws.ok && k.ok;
     };
     // שמירה אוטומטית של כל שינוי, בלי צורך ללחוץ על כפתור
     $('#s-test').addEventListener('click', async () => {
       const out = $('#s-test-out');
-      const key = cleanKey($('#s-key').value);
+      const { ok, key } = readKey();
+      if (!ok) { out.textContent = ''; return; }
       if (!key) { out.textContent = 'צריך להזין מפתח'; return; }
       out.textContent = 'בודק...'; out.className = 'small muted';
       try {

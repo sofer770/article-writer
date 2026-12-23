@@ -82,6 +82,8 @@ export function cleanKey(k) {
   return String(k || '').replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff"'`]/g, '');
 }
 
+export const isApiKey = (k) => /^sk-ant-/.test(k);
+
 /** מחזיר מזהה סביבת עבודה תקין (wrkspc_...), או ריק אם הערך לא תקין. ערך שגוי גורם לשרת לדחות כל בקשה. */
 export function cleanWorkspaceId(v) {
   const id = cleanKey(v);
