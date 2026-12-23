@@ -82,8 +82,14 @@ export function cleanKey(k) {
   return String(k || '').replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff"'`]/g, '');
 }
 
+/** מחזיר מזהה סביבת עבודה תקין (wrkspc_...), או ריק אם הערך לא תקין. ערך שגוי גורם לשרת לדחות כל בקשה. */
+export function cleanWorkspaceId(v) {
+  const id = cleanKey(v);
+  return /^wrkspc_[A-Za-z0-9]+$/.test(id) ? id : '';
+}
+
 function makeClient(apiKey, workspaceId) {
-  const ws = String(workspaceId || '').trim();
+  const ws = cleanWorkspaceId(workspaceId);
   return new Anthropic({
     apiKey: cleanKey(apiKey),
     dangerouslyAllowBrowser: true,

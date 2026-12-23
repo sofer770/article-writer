@@ -1,6 +1,6 @@
 import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from './db.js';
 import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
-import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, DEFAULT_MODEL } from './generate.js';
+import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, cleanWorkspaceId, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 import { DEFAULT_TOPICS } from './topics.js';
@@ -20,6 +20,7 @@ let swReg = null;
 // ---------- הגדרות ----------
 async function loadSettings() {
   settings = { ...DEFAULTS, ...((await kvGet('settings')) || {}) };
+  settings.workspaceId = cleanWorkspaceId(settings.workspaceId);
 }
 async function saveSettings() { await kvSet('settings', settings); }
 const timeMinutes = () => { const [h, m] = settings.time.split(':').map(Number); return h * 60 + (m || 0); };
@@ -62,6 +63,62 @@ async function saveToFolder(a, interactive) {
   await putArticle(a);
   return true;
 }
+
+// ---------- גיבוי ----------
+const backupData = async () => ({ app: 'article-writer', exportedAt: new Date().toISOString(), articles: await allArticles(), settings: { ...settings, apiKey: '' } });
+
+// מבקש הרשאה לתיקייה. חייב לרוץ מיד אחרי לחיצה של המשתמש, אחרת Chrome חוסם את הבקשה.
+async function askFolderPermission() {
+  try { await (await folderHandle())?.requestPermission({ mode: 'readwrite' }); } catch (e) { console.warn(e); }
+}
+
+/**
+ * קובץ הגיבוי של ההתקנה הזו. אחרי מחיקת נתוני הדפדפן נוצר מזהה חדש, ולכן נכתב קובץ חדש
+ * והגיבוי הישן (והמלא יותר) נשאר בתיקייה. קובץ שלא שייך להתקנה הזו אף פעם לא נדרס.
+ */
+async function ownBackupFile(dir, own) {
+  for (let n = 1; ; n++) {
+    const name = `${own.base}${n > 1 ? `-${n}` : ''}.json`;
+    let fh;
+    try { fh = await dir.getFileHandle(name); } catch (e) {
+      if (e?.name === 'NotFoundError') return dir.getFileHandle(name, { create: true });
+      throw e;
+    }
+    try { if (JSON.parse(await (await fh.getFile()).text()).backupId === own.id) return fh; } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+  }
+}
+
+/** שומר את כל המאמרים וההגדרות (בלי מפתח ה-API) בתיקייה שנבחרה. התוצאה נשמרת ומוצגת במסך הבית ובהגדרות. */
+async function autoBackup() {
+  const dir = await folderHandle();
+  if (!dir) return false;
+  const last = (await kvGet('backupState')) || {};
+  try {
+    if ((await dir.queryPermission({ mode: 'readwrite' })) !== 'granted') throw new DOMException('', 'NotAllowedError');
+    let own = await kvGet('backupFile');
+    if (!own) { own = { id: crypto.randomUUID(), base: `גיבוי-מאמרים-אוטומטי-${israelNow().dateKey}` }; await kvSet('backupFile', own); }
+    const data = await backupData();
+    const fh = await ownBackupFile(dir, own);
+    const w = await fh.createWritable();
+    await w.write(JSON.stringify({ ...data, backupId: own.id }, null, 1));
+    await w.close();
+    await kvSet('backupState', { at: Date.now(), file: fh.name, count: data.articles.length });
+    return true;
+  } catch (e) {
+    console.warn(e);
+    const error = e?.name === 'NotAllowedError' ? 'Chrome צריך אישור מחודש לתיקייה.'
+      : e?.name === 'NotFoundError' ? 'התיקייה לא נמצאה. בחרו תיקייה מחדש בהגדרות.' : (e?.message || String(e));
+    await kvSet('backupState', { ...last, error });
+    return false;
+  }
+}
+async function backupNow() {
+  await askFolderPermission();
+  const ok = await autoBackup();
+  toast(ok ? 'הגיבוי נשמר בתיקייה' : 'הגיבוי לא נשמר: ' + ((await kvGet('backupState'))?.error || 'לא נבחרה תיקייה'), ok ? 'ok' : 'err');
+  render();
+}
+
 async function download(a) {
   const blob = await articleToDocx(a);
   if (window.showSaveFilePicker) {
@@ -88,6 +145,8 @@ async function historyForPrompt(excludeId) {
 async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
   if (busy) { toast('כבר נכתב מאמר כרגע, רגע בבקשה'); return; }
   if (!settings.apiKey) { toast('צריך להזין מפתח API בהגדרות', 'err'); location.hash = '#/settings'; return; }
+  if (!auto) await askFolderPermission();
+  if (busy) return;
   const abort = new AbortController();
   busy = { label: rewriteOf ? 'כותב מחדש את המאמר...' : 'כותב את המאמר של היום...', chars: 0, abort };
   render();
@@ -108,7 +167,8 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
     }
     await putArticle(a);
     if (topic) await markTopicUsed(topic, dateKey);
-    if (settings.autoSave) { try { await saveToFolder(a, !auto); } catch (e) { console.warn(e); } }
+    if (settings.autoSave) { try { await saveToFolder(a, false); } catch (e) { console.warn(e); } }
+    await autoBackup();
     busy = null;
     notify(prev ? 'הגרסה החדשה מוכנה' : 'המאמר היומי מוכן! ✍️', a.title, a.id);
     toast(prev ? 'הגרסה החדשה מוכנה' : 'המאמר מוכן: ' + a.title, 'ok');
@@ -210,6 +270,10 @@ async function viewHome() {
   else if (!('Notification' in window) || Notification.permission !== 'granted') status = `<div class="alert soft">ההתראות כבויות. <button class="link" id="perm">לאפשר התראות</button> כדי לקבל בועה כשהמאמר מוכן.</div>`;
   if (st.date === now.dateKey && st.lastError && !today) status += `<div class="alert">ניסיון הכתיבה האחרון נכשל: ${esc(st.lastError)}</div>`;
 
+  const backup = (await kvGet('backupState')) || {};
+  if (!(await folderHandle())) status += `<div class="alert soft">אין גיבוי אוטומטי, כי לא נבחרה תיקייה. אם נתוני Chrome יימחקו, המאמרים יאבדו. <a href="#/settings">לבחירת תיקייה</a></div>`;
+  else if (backup.error) status += `<div class="alert">הגיבוי האחרון לא נשמר: ${esc(backup.error)} <button class="link" id="backup-now">גיבוי עכשיו</button></div>`;
+
   let next = '';
   if (slot) next = slot.today ? `היום ב-${settings.time}` : slot.tomorrow ? `מחר ב-${settings.time}` : `${fmtDate(slot.dateKey)} ב-${settings.time}`;
   const holidayNote = day.holiday ? `<p class="muted">היום ${esc(day.holiday)}, אין כתיבה אוטומטית.</p>` : '';
@@ -305,6 +369,7 @@ const seoRow = (k, v) => `<div><dt>${k}</dt><dd><span>${esc(v)}</span><button cl
 
 async function viewSettings() {
   const folder = await folderHandle();
+  const backup = (await kvGet('backupState')) || {};
   const notif = !('Notification' in window) ? 'לא נתמך' : Notification.permission === 'granted' ? 'פעילות ✓' : Notification.permission === 'denied' ? 'חסומות (יש לאפשר בהגדרות Chrome)' : 'כבויות';
   return `<section class="card settings">
     <h2>הגדרות</h2>
@@ -315,6 +380,7 @@ async function viewSettings() {
     <div class="key-test"><button type="button" class="btn ghost small" id="s-test">בדיקת מפתח</button> <span id="s-test-out" class="small"></span></div>
     <label>מזהה סביבת עבודה (Workspace ID), לא חובה
       <input id="s-ws" value="${esc(settings.workspaceId || '')}" placeholder="wrkspc_..." autocomplete="off" spellcheck="false" dir="ltr">
+      <span class="small err" id="s-ws-err" hidden>הערך לא נשמר. מזהה תקין מתחיל ב-wrkspc_, ואם אין לכם כזה, השאירו את השדה ריק.</span>
       <span class="muted small">צריך רק אם השרת מבקש אותו (מפתח שמוגדר לכל הארגון). נמצא בעמוד Workspaces ב-Console.</span>
     </label>
     <div class="grid2">
@@ -328,10 +394,11 @@ async function viewSettings() {
     </fieldset>
     <label class="check"><input type="checkbox" id="s-hol" ${settings.skipHolidays ? 'checked' : ''}> לדלג על חגי ישראל (ראש השנה, יום כיפור, סוכות, שמחת תורה, פסח, שבועות, יום העצמאות)</label>
     <label class="check"><input type="checkbox" id="s-erev" ${settings.skipErev ? 'checked' : ''}> לדלג גם על ערבי חג</label>
-    <fieldset><legend>שמירת קובצי Word</legend>
-      <p class="muted small">${folder ? `תיקייה נבחרה: <strong>${esc(folder.name)}</strong>` : 'לא נבחרה תיקייה. אפשר תמיד להוריד מכל מאמר.'}</p>
-      <div class="actions"><button class="btn ghost" id="pick-folder">${folder ? 'החלפת תיקייה' : 'בחירת תיקייה לשמירה אוטומטית'}</button></div>
-      <label class="check"><input type="checkbox" id="s-autosave" ${settings.autoSave ? 'checked' : ''}> לשמור כל מאמר חדש לתיקייה אוטומטית</label>
+    <fieldset><legend>תיקייה לגיבוי ולקובצי Word</legend>
+      <p class="muted small">${folder ? `תיקייה נבחרה: <strong>${esc(folder.name)}</strong>` : 'לא נבחרה תיקייה, ולכן אין גיבוי אוטומטי.'}</p>
+      <p class="muted small">אחרי כל מאמר נשמר בתיקייה הזו קובץ גיבוי עם כל המאמרים וההגדרות, בלי מפתח ה-API.</p>
+      <div class="actions"><button class="btn ghost" id="pick-folder">${folder ? 'החלפת תיקייה' : 'בחירת תיקייה'}</button></div>
+      <label class="check"><input type="checkbox" id="s-autosave" ${settings.autoSave ? 'checked' : ''}> לשמור בתיקייה גם קובץ Word של כל מאמר חדש</label>
     </fieldset>
     <fieldset><legend>התראות</legend>
       <p class="muted small">מצב: ${notif}</p>
@@ -351,8 +418,10 @@ async function viewSettings() {
   </section>
   <section class="card">
     <h2>גיבוי</h2>
-    <p class="muted small">כל המאמרים נשמרים בתוך האפליקציה במחשב הזה. מומלץ לגבות מדי פעם.</p>
-    <div class="actions"><button class="btn ghost" id="export">ייצוא גיבוי</button><label class="btn ghost file">ייבוא גיבוי<input type="file" id="import" accept=".json" hidden></label></div>
+    <p class="muted small">המאמרים נשמרים בתוך Chrome במחשב הזה, וניקוי של נתוני הדפדפן מוחק אותם. כדי לשחזר, לוחצים "ייבוא גיבוי" ובוחרים את קובץ הגיבוי מהתיקייה.</p>
+    ${backup.at ? `<p class="muted small">גיבוי אוטומטי אחרון: ${esc(new Date(backup.at).toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }))}, ${backup.count} מאמרים, בקובץ <strong>${esc(backup.file)}</strong></p>` : ''}
+    ${folder && backup.error ? `<div class="alert">הגיבוי האחרון לא נשמר: ${esc(backup.error)}</div>` : ''}
+    <div class="actions">${folder ? '<button class="btn ghost" id="backup-now">גיבוי עכשיו</button>' : ''}<button class="btn ghost" id="export">ייצוא גיבוי</button><label class="btn ghost file">ייבוא גיבוי<input type="file" id="import" accept=".json" hidden></label></div>
   </section>`;
 }
 
@@ -378,6 +447,7 @@ function bind(page, id, mode) {
   $('#cancel')?.addEventListener('click', () => busy?.abort.abort());
   $('#write-now')?.addEventListener('click', () => runWrite({ dateKey: israelNow().dateKey, auto: false }));
   document.querySelectorAll('#perm').forEach((b) => b.addEventListener('click', async () => { await Notification.requestPermission(); render(); }));
+  $('#backup-now')?.addEventListener('click', backupNow);
   $('#search')?.addEventListener('input', (e) => { searchQ = e.target.value; render(); });
 
   if (page === 'article' && mode === 'edit') {
@@ -391,6 +461,7 @@ function bind(page, id, mode) {
         body_markdown: $('#e-body').value, image_prompt: $('#e-img').value.trim(), updatedAt: Date.now(),
       });
       await putArticle(a);
+      await autoBackup();
       toast('נשמר', 'ok');
       location.hash = '#/article/' + id;
     });
@@ -428,7 +499,7 @@ function bind(page, id, mode) {
         const a = await getArticle(id);
         a.image_prompt = await writeImagePrompt({ apiKey: settings.apiKey, workspaceId: settings.workspaceId, model: settings.model, article: a });
         a.updatedAt = Date.now();
-        await putArticle(a); toast('תיאור התמונה מוכן', 'ok');
+        await putArticle(a); await autoBackup(); toast('תיאור התמונה מוכן', 'ok');
       } catch (e) { console.error(e); toast(friendlyError(e), 'err'); }
       render();
     });
@@ -437,13 +508,20 @@ function bind(page, id, mode) {
       const a = await getArticle(id); const i = Number(b.dataset.restore); const v = a.versions[i];
       a.versions.splice(i, 1, { ...pick(a), at: a.updatedAt || a.createdAt });
       Object.assign(a, pick(v), { updatedAt: Date.now() });
-      await putArticle(a); toast('הגרסה שוחזרה', 'ok'); render();
+      await putArticle(a); await autoBackup(); toast('הגרסה שוחזרה', 'ok'); render();
     }));
   }
 
   if (page === 'settings') {
+    // ערך לא תקין בשדה Workspace ID לא נשמר, והערך התקין הקודם נשאר
+    const readWorkspace = () => {
+      const raw = $('#s-ws').value.trim(); const id = cleanWorkspaceId(raw); const ok = !raw || !!id;
+      $('#s-ws-err').hidden = ok;
+      return { ok, id: ok ? id : settings.workspaceId };
+    };
     const collect = async (showToast) => {
-      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = $('#s-ws').value.trim();
+      const ws = readWorkspace();
+      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = ws.id;
       settings.time = $('#s-time').value || '10:00';
       settings.model = $('#s-model').value;
       settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
@@ -452,7 +530,9 @@ function bind(page, id, mode) {
       settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
       settings.topics = parseTopics($('#s-topics').value);
       await saveSettings();
-      if (showToast) toast(showToast, 'ok');
+      if (!ws.ok) toast('מזהה סביבת העבודה לא תקין ולא נשמר', 'err');
+      else if (showToast) toast(showToast, 'ok');
+      return ws.ok;
     };
     // שמירה אוטומטית של כל שינוי, בלי צורך ללחוץ על כפתור
     $('#s-test').addEventListener('click', async () => {
@@ -461,7 +541,7 @@ function bind(page, id, mode) {
       if (!key) { out.textContent = 'צריך להזין מפתח'; return; }
       out.textContent = 'בודק...'; out.className = 'small muted';
       try {
-        await testKey({ apiKey: key, workspaceId: $('#s-ws').value.trim() });
+        await testKey({ apiKey: key, workspaceId: readWorkspace().id });
         out.textContent = 'המפתח עובד ✓'; out.className = 'small ok';
       } catch (e) { console.error(e); out.textContent = friendlyError(e); out.className = 'small err'; }
     });
@@ -469,15 +549,7 @@ function bind(page, id, mode) {
     $('#s-key').addEventListener('input', () => { clearTimeout(keyTimer); keyTimer = setTimeout(() => collect($('#s-key').value.trim() ? 'המפתח נשמר ✓' : null).then(schedulerTick), 600); });
     document.querySelectorAll('.settings input:not(#s-key), .settings select, .settings textarea').forEach((el) => el.addEventListener('change', () => collect('נשמר ✓')));
     $('#save-settings').addEventListener('click', async () => {
-      settings.apiKey = cleanKey($('#s-key').value); settings.workspaceId = $('#s-ws').value.trim();
-      settings.time = $('#s-time').value || '10:00';
-      settings.model = $('#s-model').value;
-      settings.days = [...document.querySelectorAll('[data-day]')].filter((c) => c.checked).map((c) => Number(c.dataset.day));
-      settings.skipHolidays = $('#s-hol').checked; settings.skipErev = $('#s-erev').checked;
-      settings.autoSave = $('#s-autosave').checked;
-      settings.basePrompt = $('#s-prompt').value.trim() || DEFAULT_PROMPT;
-      settings.topics = parseTopics($('#s-topics').value);
-      await saveSettings();
+      if (!(await collect())) return;
       toast('ההגדרות נשמרו', 'ok');
       render();
     });
@@ -497,10 +569,11 @@ function bind(page, id, mode) {
     });
     $('#pick-folder').addEventListener('click', async () => {
       if (!window.showDirectoryPicker) { toast('הדפדפן לא תומך בבחירת תיקייה', 'err'); return; }
-      try { const dir = await window.showDirectoryPicker({ id: 'articles', mode: 'readwrite', startIn: 'documents' }); await kvSet('folder', dir); toast('התיקייה נבחרה', 'ok'); render(); } catch {}
+      try { const dir = await window.showDirectoryPicker({ id: 'articles', mode: 'readwrite', startIn: 'documents' }); await kvSet('folder', dir); } catch { return; }
+      await backupNow();
     });
     $('#export').addEventListener('click', async () => {
-      const data = JSON.stringify({ app: 'article-writer', exportedAt: new Date().toISOString(), articles: await allArticles(), settings: { ...settings, apiKey: '' } }, null, 1);
+      const data = JSON.stringify(await backupData(), null, 1);
       const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
       const l = Object.assign(document.createElement('a'), { href: url, download: `גיבוי-מאמרים-${israelNow().dateKey}.json` }); l.click();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
@@ -509,7 +582,8 @@ function bind(page, id, mode) {
       try {
         const data = JSON.parse(await e.target.files[0].text());
         for (const a of data.articles || []) if (a.id && a.title) await putArticle(a);
-        if (data.app === 'article-writer' && data.settings) { settings = { ...DEFAULTS, ...data.settings, apiKey: settings.apiKey || '' }; await saveSettings(); }
+        if (data.app === 'article-writer' && data.settings) { settings = { ...DEFAULTS, ...data.settings, apiKey: settings.apiKey || '', workspaceId: cleanWorkspaceId(data.settings.workspaceId) }; await saveSettings(); }
+        await autoBackup();
         toast(`יובאו ${(data.articles || []).length} מאמרים`, 'ok'); render();
       } catch { toast('קובץ הגיבוי לא תקין', 'err'); }
     });
