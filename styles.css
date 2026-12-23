@@ -103,4 +103,5 @@ legend { font-weight: 700; padding: 0 6px; }
 .key-test { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -4px 0 12px; }
 .key-test .ok { color: var(--brand); font-weight: 600; }
 .key-test .err { color: var(--err); overflow-wrap: anywhere; }
-#s-ws-err { color: var(--err); }
+.secret { -webkit-text-security: disc; }
+#s-key-err, #s-ws-err { color: var(--err); }
