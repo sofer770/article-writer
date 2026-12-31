@@ -4,6 +4,7 @@ import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, isApi
 import { articleToDocx, docxFileName } from './word.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 import { DEFAULT_TOPICS } from './topics.js';
+import { igTick, viewInstagram, bindInstagram, viewIgSettings, bindIgSettings } from './instagram.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -26,15 +27,15 @@ async function saveSettings() { await kvSet('settings', settings); }
 const timeMinutes = () => { const [h, m] = settings.time.split(':').map(Number); return h * 60 + (m || 0); };
 
 // ---------- התראות ----------
-async function notify(title, body, articleId) {
+async function notify(title, body, articleId, page = 'article') {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
-  const opts = { body, icon: './icons/icon-192.png', badge: './icons/icon-192.png', tag: 'article-' + (articleId || 'msg'), requireInteraction: !!articleId, data: { id: articleId }, lang: 'he', dir: 'rtl' };
+  const opts = { body, icon: './icons/icon-192.png', badge: './icons/icon-192.png', tag: 'article-' + (articleId || 'msg'), requireInteraction: !!articleId, data: { id: articleId, page }, lang: 'he', dir: 'rtl' };
   try {
     const reg = swReg || (await navigator.serviceWorker?.ready);
     if (reg) return reg.showNotification(title, opts);
   } catch {}
   const n = new Notification(title, opts);
-  n.onclick = () => { window.focus(); if (articleId) location.hash = '#/article/' + articleId; };
+  n.onclick = () => { window.focus(); if (articleId) location.hash = `#/${page}/${articleId}`; };
 }
 
 function toast(msg, kind = '') {
@@ -200,7 +201,7 @@ async function markTopicUsed(topic, dateKey) {
 }
 const parseTopics = (txt) => txt.split('\n').map((l) => l.replace(/^\s*(\d+[.)]|[-*•])\s*/, '').trim()).filter(Boolean);
 
-const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt });
+const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt, photo_query: o.photo_query });
 
 // ---------- תזמון ----------
 async function hasArticleFor(dateKey) {
@@ -337,6 +338,7 @@ async function viewArticle(id, mode) {
     <div class="toolbar">
       <button class="btn" id="dl">הורדת Word</button>
       <button class="btn ghost" id="copy">העתקת הטקסט</button>
+      <a class="btn ghost" href="#/instagram/${a.id}">${a.ig?.publishedAt ? 'פורסם באינסטגרם ✓' : 'פרסום באינסטגרם'}</a>
       <a class="btn ghost" href="#/article/${a.id}/edit">עריכה</a>
       <button class="btn ghost" id="rewrite" ${busy ? 'disabled' : ''}>כתוב מחדש</button>
       <button class="btn ghost danger" id="del">מחיקה</button>
@@ -434,7 +436,8 @@ async function render() {
   let html;
   if (page === 'archive') html = await viewArchive();
   else if (page === 'article') html = await viewArticle(id, mode);
-  else if (page === 'settings') html = await viewSettings();
+  else if (page === 'instagram') html = await viewInstagram(id);
+  else if (page === 'settings') html = (await viewSettings()) + (await viewIgSettings());
   else html = await viewHome();
   const main = $('#main');
   const focusSearch = document.activeElement?.id === 'search';
@@ -450,6 +453,9 @@ function bind(page, id, mode) {
   document.querySelectorAll('#perm').forEach((b) => b.addEventListener('click', async () => { await Notification.requestPermission(); render(); }));
   $('#backup-now')?.addEventListener('click', backupNow);
   $('#search')?.addEventListener('input', (e) => { searchQ = e.target.value; render(); });
+
+  if (page === 'instagram') bindInstagram(id, { toast, render, autoBackup });
+  if (page === 'settings') bindIgSettings({ toast, render });
 
   if (page === 'article' && mode === 'edit') {
     const meta = $('#e-meta'); const cnt = () => ($('#meta-count').textContent = `(${meta.value.length} תווים)`); cnt(); meta.addEventListener('input', cnt);
@@ -605,6 +611,7 @@ const standalone = () => matchMedia('(display-mode: standalone)').matches || mat
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (!standalone()) $('#install').hidden = false; });
 window.addEventListener('appinstalled', () => { $('#install').hidden = true; toast('האפליקציה הותקנה', 'ok'); });
 
+const tick = () => schedulerTick().then(() => igTick(settings, notify)).catch((e) => console.warn(e));
 async function init() {
   await loadSettings();
   // מבקש מ-Chrome לא למחוק את הארכיון לבד כשחסר מקום בדיסק
@@ -619,7 +626,7 @@ async function init() {
       reload();
     });
     setInterval(() => swReg?.update().catch(() => {}), 30 * 60 * 1000);
-    navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.open) location.hash = '#/article/' + e.data.open; });
+    navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.open) location.hash = `#/${e.data.page || 'article'}/${e.data.open}`; });
   }
   $('#install').addEventListener('click', async () => {
     const help = 'אם לא נפתח חלון התקנה: בתפריט ⋮ של Chrome בוחרים "העברה, שמירה ושיתוף" ואז "התקנת הדף כאפליקציה".';
@@ -634,16 +641,16 @@ async function init() {
   window.addEventListener('hashchange', render);
   window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
   const params = new URLSearchParams(location.search);
-  if (params.get('open')) location.hash = '#/article/' + params.get('open');
+  if (params.get('open')) location.hash = `#/${params.get('page') === 'instagram' ? 'instagram' : 'article'}/${params.get('open')}`;
   await render();
-  schedulerTick();
-  setInterval(schedulerTick, 30 * 1000);
+  tick();
+  setInterval(tick, 30 * 1000);
   setInterval(() => { if (!busy && (location.hash || '#/') === '#/') render(); }, 5 * 60 * 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulerTick(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
   // כשהחלון חוזר לפעול (אחרי שינה של המחשב, הקפאה של Chrome או פתיחה מהמשימה המתוזמנת) בודקים מיד
-  window.addEventListener('focus', () => schedulerTick());
-  window.addEventListener('pageshow', () => schedulerTick());
-  document.addEventListener('resume', () => schedulerTick());
-  if ('launchQueue' in window) window.launchQueue.setConsumer(() => schedulerTick());
+  window.addEventListener('focus', () => tick());
+  window.addEventListener('pageshow', () => tick());
+  document.addEventListener('resume', () => tick());
+  if ('launchQueue' in window) window.launchQueue.setConsumer(() => tick());
 }
 init();

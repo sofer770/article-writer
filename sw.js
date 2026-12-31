@@ -1,5 +1,5 @@
-const CACHE = 'article-writer-v14';
-const SHELL = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+const CACHE = 'article-writer-v15';
+const SHELL = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/logo.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -23,12 +23,12 @@ self.addEventListener('fetch', (e) => {
 // לחיצה על הבועה פותחת את המאמר
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
-  const id = e.notification.data?.id;
+  const { id, page } = e.notification.data || {};
   e.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const c of all) {
-      if ('focus' in c) { await c.focus(); if (id) c.postMessage({ open: id }); return; }
+      if ('focus' in c) { await c.focus(); if (id) c.postMessage({ open: id, page }); return; }
     }
-    await self.clients.openWindow('./' + (id ? '?open=' + id : ''));
+    await self.clients.openWindow('./' + (id ? `?open=${id}&page=${page || 'article'}` : ''));
   })());
 });

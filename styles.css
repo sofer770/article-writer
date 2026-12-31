@@ -105,3 +105,12 @@ legend { font-weight: 700; padding: 0 6px; }
 .key-test .err { color: var(--err); overflow-wrap: anywhere; }
 .secret { -webkit-text-security: disc; }
 #s-key-err, #s-ws-err { color: var(--err); }
+
+/* אינסטגרם */
+.ig h3 { margin: 18px 0 8px; font-size: 1.05rem; }
+.ig-preview { display: block; width: min(100%, 420px); aspect-ratio: 1; border-radius: 12px; margin-bottom: 10px; }
+.ig-preview[hidden] { display: none; }
+.ig-photos { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-width: 420px; margin-top: 8px; }
+.ig-photos button { padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; cursor: pointer; background: none; }
+.ig-photos img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.ig-settings label { display: block; margin: 10px 0; }

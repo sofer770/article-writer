@@ -6,7 +6,7 @@ export const DEFAULT_MODEL = 'claude-opus-5-5';
 const SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['topic', 'title', 'main_keyword', 'meta_description', 'long_tail_keywords', 'tags', 'body_markdown', 'image_prompt'],
+  required: ['topic', 'title', 'main_keyword', 'meta_description', 'long_tail_keywords', 'tags', 'body_markdown', 'image_prompt', 'photo_query'],
   properties: {
     topic: { type: 'string', description: 'הנושא שנבחר, במשפט קצר' },
     title: { type: 'string', description: 'כותרת קצרה מאוד למאמר, כוללת את מילת המפתח הראשית' },
@@ -22,6 +22,7 @@ const SCHEMA = {
       type: 'string',
       description: 'Image prompt in English for Google Gemini: one photorealistic square (1:1) image for the top of this article.',
     },
+    photo_query: { type: 'string', description: '2-4 English words for searching a real stock photograph that fits this article' },
   },
 };
 
