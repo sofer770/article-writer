@@ -1,7 +1,8 @@
 // פרסום המאמר היומי באינסטגרם, רק אחרי אישור של המשתמש.
 // ההגדרות (כולל אסימון הגישה) נשמרות בנפרד מ-settings, ולכן לא נכנסות לקובצי הגיבוי.
 import { kvGet, kvSet, getArticle, putArticle, allArticles } from './db.js';
-import { israelNow, isWritingDay } from './calendar.js';
+import { israelNow, isWritingDay, DAY_NAMES } from './calendar.js';
+import { makeReel, reelLines, reelMimeType } from './reel.js';
 
 const GRAPH = 'https://graph.facebook.com';
 const SIZE = 1080;
@@ -10,10 +11,11 @@ const DEFAULT_FOOTER = 'המידע כללי ואינו מחליף ייעוץ ר�
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const DEFAULTS = { time: '10:30', footer: DEFAULT_FOOTER, pageId: '', pageName: '', pageToken: '', igId: '', username: '' };
+const DEFAULTS = { time: '10:30', footer: DEFAULT_FOOTER, pageId: '', pageName: '', pageToken: '', igId: '', username: '', reelDays: [2, 4] };
 export const igConfig = async () => ({ ...DEFAULTS, ...((await kvGet('ig')) || {}) });
 const saveConfig = async (patch) => kvSet('ig', { ...(await igConfig()), ...patch });
 const connected = (c) => !!(c.pageToken && c.igId && c.pageId);
+export const isReelDay = (cfg, dateKey) => cfg.reelDays.includes(new Date(dateKey + 'T12:00:00Z').getUTCDay());
 
 // ---------- כיתוב ----------
 const hashtag = (s) => {
@@ -52,11 +54,11 @@ export function withLink(caption, link) {
 }
 
 // ---------- Meta Graph API ----------
-async function graph(path, params = {}, { method = 'GET', file } = {}) {
+async function graph(path, params = {}, { method = 'GET', file, fileName = 'post.jpg' } = {}) {
   const data = method === 'GET' ? new URLSearchParams(params) : new FormData();
   if (method !== 'GET') {
     for (const [k, v] of Object.entries(params)) data.append(k, v);
-    if (file) data.append('source', file, 'post.jpg');
+    if (file) data.append('source', file, fileName);
   }
   const res = await fetch(`${GRAPH}/${path}${method === 'GET' ? '?' + data : ''}`, method === 'GET' ? {} : { method, body: data });
   const json = await res.json().catch(() => ({}));
@@ -98,16 +100,62 @@ export async function publish({ cfg, image, caption, onStep = () => {} }) {
     if (s === 'ERROR' || s === 'EXPIRED' || i >= 30) throw new Error('אינסטגרם לא הצליחה לעבד את התמונה.');
     await sleep(2000);
   }
+  return release(cfg, box.id, onStep);
+}
+
+async function waitReady(boxId, token, tries, what) {
+  for (let i = 0; ; i++) {
+    const { status_code: s } = await graph(boxId, { fields: 'status_code', access_token: token });
+    if (s === 'FINISHED') return;
+    if (s === 'ERROR' || s === 'EXPIRED' || i >= tries) throw new Error(`אינסטגרם לא הצליחה לעבד את ${what}.`);
+    await sleep(3000);
+  }
+}
+
+async function release(cfg, creationId, onStep) {
+  const token = cfg.pageToken;
   onStep('מפרסם...');
   let post;
   try {
-    post = await graph(`${cfg.igId}/media_publish`, { creation_id: box.id, access_token: token }, { method: 'POST' });
+    post = await graph(`${cfg.igId}/media_publish`, { creation_id: creationId, access_token: token }, { method: 'POST' });
   } catch (e) {
     throw new Error(e.message + ' - לפני ניסיון נוסף בדקו באינסטגרם שהפוסט לא עלה.');
   }
   let permalink = '';
   try { ({ permalink = '' } = await graph(post.id, { fields: 'permalink', access_token: token })); } catch {}
   return { mediaId: post.id, permalink };
+}
+
+/** העלאה ישירה לאינסטגרם. אם הדפדפן נחסם מול שרת ההעלאה, עוברים דרך סרטון לא מפורסם בדף הפייסבוק. */
+async function reelContainer(cfg, video, caption, onStep) {
+  const token = cfg.pageToken;
+  const base = { media_type: 'REELS', caption, share_to_feed: 'true', access_token: token };
+  onStep('מעלה את הסרטון...');
+  const direct = await graph(`${cfg.igId}/media`, { ...base, upload_type: 'resumable' }, { method: 'POST' });
+  try {
+    const res = await fetch(direct.uri, { method: 'POST', headers: { Authorization: `OAuth ${token}`, offset: '0', file_size: String(video.size) }, body: video });
+    if (!res.ok || !(await res.json()).success) throw new Error(String(res.status));
+    return direct.id;
+  } catch (e) {
+    console.warn('העלאה ישירה נכשלה', e);
+  }
+  const up = await graph(`${cfg.pageId}/videos`, { published: 'false', access_token: token }, { method: 'POST', file: video, fileName: 'reel.mp4' });
+  let url = '';
+  for (let i = 0; i < 40 && !url; i++) {
+    const v = await graph(up.id, { fields: 'source,status', access_token: token });
+    if (v.status?.video_status === 'ready') url = v.source || '';
+    if (v.status?.video_status === 'error') break;
+    if (!url) await sleep(3000);
+  }
+  if (!url) throw new Error('פייסבוק לא הצליחה להכין את הסרטון.');
+  return (await graph(`${cfg.igId}/media`, { ...base, video_url: url }, { method: 'POST' })).id;
+}
+
+export async function publishReel({ cfg, video, caption, onStep = () => {} }) {
+  const id = await reelContainer(cfg, video, caption, onStep);
+  onStep('אינסטגרם מעבדת את הסרטון. זה יכול לקחת כמה דקות...');
+  await waitReady(id, cfg.pageToken, 100, 'הסרטון');
+  return release(cfg, id, onStep);
 }
 
 // ---------- תמונה ----------
@@ -154,7 +202,7 @@ export async function igTick(settings, notify) {
   const a = (await allArticles()).find((x) => x.date === now.dateKey);
   if (!a || a.ig?.publishedAt) return;
   await kvSet('igNotified', now.dateKey);
-  notify('פוסט לאינסטגרם: צריך את תמונת המאמר', a.title, a.id, 'instagram');
+  notify(isReelDay(cfg, now.dateKey) ? 'סרטון לאינסטגרם: צריך את תמונת המאמר' : 'פוסט לאינסטגרם: צריך את תמונת המאמר', a.title, a.id, 'instagram');
   if (!location.hash || location.hash === '#/') location.hash = '#/instagram/' + a.id;
 }
 
@@ -170,24 +218,36 @@ export async function viewInstagram(id) {
     return `<section class="card"><h2>הפוסט פורסם ✓</h2><p>${esc(a.title)}</p>
       <div class="actions">${a.ig.permalink ? `<a class="btn" href="${esc(a.ig.permalink)}" target="_blank" rel="noopener">לצפייה באינסטגרם</a>` : ''}<a class="btn ghost" href="#/article/${a.id}">חזרה למאמר</a></div></section>`;
   }
-  if (draft.id !== id) draft = { id, file: null, image: null, preview: '', logo: true };
+  if (draft.id !== id) draft = { id, file: null, image: null, preview: '', logo: true, mode: isReelDay(cfg, a.date) ? 'reel' : 'photo', video: null, videoUrl: '' };
+  const reel = draft.mode === 'reel';
+  const hasMusic = !!(await kvGet('igMusic'));
   const caption = a.ig?.caption || buildCaption(a, cfg.footer);
   return `<section class="card ig">
     <h2>תצוגה מקדימה לאינסטגרם</h2>
     <p class="muted small">שום דבר לא מתפרסם בלי לחיצה על "מאשר, לפרסם".</p>
     ${connected(cfg) ? `<p class="muted small">יתפרסם בחשבון <strong dir="ltr">@${esc(cfg.username)}</strong></p>` : '<div class="alert soft">אינסטגרם עוד לא מחובר. <a href="#/settings">לחיבור בהגדרות</a></div>'}
+    <div class="days">${[['photo', 'פוסט תמונה'], ['reel', 'סרטון (Reel)']].map(([v, l]) => `<label class="chip"><input type="radio" name="ig-mode" value="${v}" ${draft.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
     <h3>1. תמונת המאמר</h3>
     <p>העלו את התמונה של המאמר, כפי שתופיע באתר. אפשר לבחור קובץ, לגרור לכאן או להדביק (Ctrl+V).</p>
     <div id="ig-drop" class="ig-drop">
       <img id="ig-preview" class="ig-preview" alt="התמונה שתתפרסם" ${draft.preview ? `src="${draft.preview}"` : 'hidden'}>
       <label class="btn ghost file">בחירת תמונה<input type="file" id="ig-file" accept="image/*" hidden></label>
     </div>
-    <label class="check"><input type="checkbox" id="ig-logo" ${draft.logo ? 'checked' : ''}> להוסיף את הלוגו בפינה</label>
+    <label class="check" ${reel ? 'hidden' : ''}><input type="checkbox" id="ig-logo" ${draft.logo ? 'checked' : ''}> להוסיף את הלוגו בפינה</label>
+    <div ${reel ? '' : 'hidden'}>
+      <label>כתוביות בסרטון (שורה לכל מסך)<textarea id="ig-lines" rows="7">${esc(a.ig?.reelLines || reelLines(a))}</textarea></label>
+      <div class="actions">
+        <label class="btn ghost file">${hasMusic ? 'החלפת מוזיקה' : 'בחירת מוזיקה'}<input type="file" id="ig-music" accept="audio/*" hidden></label>
+        <span class="muted small">${hasMusic ? 'המוזיקה שמורה ✓' : 'בחרו פעם אחת קובץ מוזיקה רגועה (MP3). <a href="https://pixabay.com/music/search/calm%20piano%20harp/" target="_blank" rel="noopener">מוזיקה חינמית ב-Pixabay</a>'}</span>
+      </div>
+      <div class="actions"><button type="button" class="btn ghost" id="ig-make">יצירת הסרטון (30 שניות)</button></div>
+      <video id="ig-video" class="ig-video" controls playsinline ${draft.videoUrl ? `src="${draft.videoUrl}"` : 'hidden'}></video>
+    </div>
     <h3>2. קישור למאמר</h3>
     <label>מה הקישור למאמר?<input id="ig-link" type="url" dir="ltr" placeholder="https://el-habriut.co.il/..." value="${esc(a.ig?.link || '')}"></label>
     <h3>3. כיתוב <span class="muted small" id="ig-count"></span></h3>
     <textarea id="ig-caption" rows="14">${esc(caption)}</textarea>
-    <div class="actions"><button class="btn" id="ig-publish" ${connected(cfg) && draft.image && !publishing ? '' : 'disabled'}>מאשר, לפרסם</button><a class="btn ghost" href="#/article/${a.id}">לא עכשיו</a></div>
+    <div class="actions"><button class="btn" id="ig-publish" ${connected(cfg) && (reel ? draft.video : draft.image) && !publishing ? '' : 'disabled'}>מאשר, לפרסם</button><a class="btn ghost" href="#/article/${a.id}">לא עכשיו</a></div>
     <p id="ig-status" class="small" role="status"></p>
   </section>`;
 }
@@ -197,7 +257,15 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
   if (!cap) return;
   const status = (t, cls = 'muted') => { const el = $('#ig-status'); if (el) { el.textContent = t; el.className = 'small ' + cls; } };
   const count = () => { $('#ig-count').textContent = `(${cap.value.length} מתוך 2,200 תווים)`; };
-  const save = async () => { const a = await getArticle(id); a.ig = { ...a.ig, caption: cap.value, link: $('#ig-link').value.trim() }; await putArticle(a); };
+  const save = async () => { const a = await getArticle(id); a.ig = { ...a.ig, caption: cap.value, link: $('#ig-link').value.trim(), reelLines: $('#ig-lines').value }; await putArticle(a); };
+  const reel = draft.mode === 'reel';
+  // שינוי בתמונה, בכתוביות או במוזיקה מבטל את הסרטון שנוצר, כדי שלא יתפרסם סרטון ישן
+  const dropVideo = () => {
+    if (!draft.video) return;
+    URL.revokeObjectURL(draft.videoUrl); draft.video = null; draft.videoUrl = '';
+    $('#ig-video').hidden = true;
+    if (reel) $('#ig-publish').disabled = true;
+  };
   count();
   cap.addEventListener('input', () => { count(); save(); });
   $('#ig-link').addEventListener('input', (e) => { cap.value = withLink(cap.value, e.target.value.trim()); count(); save(); });
@@ -209,9 +277,10 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
       const logo = $('#ig-logo').checked;
       const blob = await composeImage(file, logo);
       if (draft.preview) URL.revokeObjectURL(draft.preview);
-      draft = { id, file, logo, image: blob, preview: URL.createObjectURL(blob) };
+      dropVideo();
+      draft = { ...draft, file, logo, image: blob, preview: URL.createObjectURL(blob) };
       const img = $('#ig-preview'); img.src = draft.preview; img.hidden = false;
-      $('#ig-publish').disabled = publishing || !connected(await igConfig());
+      $('#ig-publish').disabled = reel || publishing || !connected(await igConfig());
       const { width, height } = await createImageBitmap(blob);
       status(`התמונה מוכנה: ${width}x${height} פיקסלים`);
     } catch (e) { console.error(e); status('לא הצלחתי לטעון את התמונה: ' + e.message, 'err'); }
@@ -227,16 +296,45 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
     if (file && cap.isConnected) { e.preventDefault(); setImage(file); }
   };
 
+  document.querySelectorAll('[name="ig-mode"]').forEach((r) => r.addEventListener('change', () => { draft.mode = r.value; render(); }));
+  $('#ig-lines').addEventListener('input', () => { dropVideo(); save(); });
+  $('#ig-music').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    await kvSet('igMusic', file);
+    dropVideo(); toast('המוזיקה נשמרה', 'ok'); render();
+  });
+  $('#ig-make').addEventListener('click', async () => {
+    if (!draft.file) { toast('קודם מעלים את תמונת המאמר', 'err'); return; }
+    const music = await kvGet('igMusic');
+    if (!music) { toast('קודם בוחרים קובץ מוזיקה', 'err'); return; }
+    const button = $('#ig-make'), owner = draft;
+    dropVideo(); button.disabled = true;
+    try {
+      const video = await makeReel({ image: owner.file, lines: $('#ig-lines').value, music, mimeType: window.__reelMime || reelMimeType(), seconds: window.__reelSeconds,
+        onProgress: (p) => status(`יוצר את הסרטון... ${Math.round(p * 100)}%. השאירו את החלון גלוי.`) });
+      if (draft !== owner || !button.isConnected) return; // עברו למסך אחר בזמן ההקלטה
+      draft.video = video; draft.videoUrl = URL.createObjectURL(video);
+      const v = $('#ig-video'); v.src = draft.videoUrl; v.hidden = false;
+      $('#ig-publish').disabled = publishing || !connected(await igConfig());
+      status('הסרטון מוכן. צפו בו לפני האישור.');
+    } catch (e) { console.error(e); status(e.message, 'err'); }
+    button.disabled = false;
+  });
+
   $('#ig-publish').addEventListener('click', async () => {
-    if (publishing || !draft.image) return;
+    if (publishing || !(reel ? draft.video : draft.image)) return;
     if (cap.value.length > 2200) { toast('הכיתוב ארוך מדי לאינסטגרם', 'err'); return; }
     publishing = true; $('#ig-publish').disabled = true;
     const run = async () => {
       const a = await getArticle(id);
       if (a.ig?.publishedAt) return; // כבר פורסם מחלון אחר
       const caption = cap.value, link = $('#ig-link').value.trim();
-      const res = await publish({ cfg: await igConfig(), image: draft.image, caption, onStep: status });
-      await putArticle({ ...(await getArticle(id)), ig: { caption, link, publishedAt: Date.now(), ...res } });
+      const cfg = await igConfig();
+      const res = reel
+        ? await publishReel({ cfg, video: draft.video, caption, onStep: status })
+        : await publish({ cfg, image: draft.image, caption, onStep: status });
+      await putArticle({ ...(await getArticle(id)), ig: { ...(await getArticle(id)).ig, caption, link, publishedAt: Date.now(), type: draft.mode, ...res } });
       await autoBackup();
       toast('הפוסט פורסם באינסטגרם', 'ok');
     };
@@ -258,6 +356,9 @@ export async function viewIgSettings() {
     <h2>אינסטגרם</h2>
     <p class="muted small">${connected(c) ? `מחובר: <strong dir="ltr">@${esc(c.username)}</strong> (דף ${esc(c.pageName)})` : 'לא מחובר.'}</p>
     <label>שעת התצוגה המקדימה<input id="ig-time" type="time" value="${esc(c.time)}"></label>
+    <fieldset><legend>ימי סרטון (בשאר ימי הכתיבה: תמונה)</legend>
+      <div class="days">${DAY_NAMES.map((n, i) => `<label class="chip"><input type="checkbox" data-reel-day="${i}" ${c.reelDays.includes(i) ? 'checked' : ''}>${n}</label>`).join('')}</div>
+    </fieldset>
     <label>משפט קבוע בסוף הכיתוב<input id="ig-footer" value="${esc(c.footer)}"></label>
     <details ${connected(c) ? '' : 'open'}><summary>${connected(c) ? 'חיבור מחדש' : 'חיבור החשבון (פעם אחת)'}</summary>
       <ol class="small muted">
@@ -285,6 +386,11 @@ export function bindIgSettings({ toast, render }) {
       toast('נשמר ✓', 'ok');
     });
   }
+  const days = document.querySelectorAll('[data-reel-day]');
+  days.forEach((d) => d.addEventListener('change', async () => {
+    await saveConfig({ reelDays: [...days].filter((x) => x.checked).map((x) => Number(x.dataset.reelDay)) });
+    toast('נשמר ✓', 'ok');
+  }));
   const use = async (acc) => { await saveConfig(acc); toast('אינסטגרם חובר: @' + acc.username, 'ok'); render(); };
   $('#ig-connect').addEventListener('click', async () => {
     const out = $('#ig-out');
