@@ -214,11 +214,13 @@ export async function viewInstagram(id) {
   const a = await getArticle(id);
   if (!a) return '<section class="card"><p>המאמר לא נמצא.</p><a href="#/archive">לארכיון</a></section>';
   const cfg = await igConfig();
-  if (a.ig?.publishedAt) {
+  // מאמר שפורסם כתמונה: אפשר לפרסם לו גם סרטון
+  const extra = !!a.ig?.publishedAt && a.ig.type !== 'reel';
+  if (a.ig?.publishedAt && !(extra && draft.id === id && draft.again)) {
     return `<section class="card"><h2>הפוסט פורסם ✓</h2><p>${esc(a.title)}</p>
-      <div class="actions">${a.ig.permalink ? `<a class="btn" href="${esc(a.ig.permalink)}" target="_blank" rel="noopener">לצפייה באינסטגרם</a>` : ''}<a class="btn ghost" href="#/article/${a.id}">חזרה למאמר</a></div></section>`;
+      <div class="actions">${a.ig.permalink ? `<a class="btn" href="${esc(a.ig.permalink)}" target="_blank" rel="noopener">לצפייה באינסטגרם</a>` : ''}${extra ? '<button type="button" class="btn" id="ig-again">יצירת סרטון למאמר הזה</button>' : ''}<a class="btn ghost" href="#/article/${a.id}">חזרה למאמר</a></div></section>`;
   }
-  if (draft.id !== id) draft = { id, file: null, image: null, preview: '', logo: true, mode: isReelDay(cfg, a.date) ? 'reel' : 'photo', video: null, videoUrl: '' };
+  if (draft.id !== id || (draft.again && !extra)) draft = { id, file: null, image: null, preview: '', logo: true, mode: isReelDay(cfg, a.date) ? 'reel' : 'photo', video: null, videoUrl: '' };
   const reel = draft.mode === 'reel';
   const hasMusic = !!(await kvGet('igMusic'));
   const caption = a.ig?.caption || buildCaption(a, cfg.footer);
@@ -226,7 +228,7 @@ export async function viewInstagram(id) {
     <h2>תצוגה מקדימה לאינסטגרם</h2>
     <p class="muted small">שום דבר לא מתפרסם בלי לחיצה על "מאשר, לפרסם".</p>
     ${connected(cfg) ? `<p class="muted small">יתפרסם בחשבון <strong dir="ltr">@${esc(cfg.username)}</strong></p>` : '<div class="alert soft">אינסטגרם עוד לא מחובר. <a href="#/settings">לחיבור בהגדרות</a></div>'}
-    <div class="days">${[['photo', 'פוסט תמונה'], ['reel', 'סרטון (Reel)']].map(([v, l]) => `<label class="chip"><input type="radio" name="ig-mode" value="${v}" ${draft.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
+    <div class="days" ${extra ? 'hidden' : ''}>${[['photo', 'פוסט תמונה'], ['reel', 'סרטון (Reel)']].map(([v, l]) => `<label class="chip"><input type="radio" name="ig-mode" value="${v}" ${draft.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
     <h3>1. תמונת המאמר</h3>
     <p>העלו את התמונה של המאמר, כפי שתופיע באתר. אפשר לבחור קובץ, לגרור לכאן או להדביק (Ctrl+V).</p>
     <div id="ig-drop" class="ig-drop">
@@ -253,6 +255,10 @@ export async function viewInstagram(id) {
 }
 
 export function bindInstagram(id, { toast, render, autoBackup }) {
+  $('#ig-again')?.addEventListener('click', () => {
+    draft = { id, again: true, file: null, image: null, preview: '', logo: true, mode: 'reel', video: null, videoUrl: '' };
+    render();
+  });
   const cap = $('#ig-caption');
   if (!cap) return;
   const status = (t, cls = 'muted') => { const el = $('#ig-status'); if (el) { el.textContent = t; el.className = 'small ' + cls; } };
@@ -328,7 +334,7 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
     publishing = true; $('#ig-publish').disabled = true;
     const run = async () => {
       const a = await getArticle(id);
-      if (a.ig?.publishedAt) return; // כבר פורסם מחלון אחר
+      if (a.ig?.publishedAt && !(draft.again && a.ig.type !== 'reel')) return; // כבר פורסם מחלון אחר
       const caption = cap.value, link = $('#ig-link').value.trim();
       const cfg = await igConfig();
       const res = reel
@@ -362,7 +368,7 @@ export async function viewIgSettings() {
       <div class="actions"><label class="btn ghost file">${music ? 'החלפת מוזיקה' : 'בחירת מוזיקה'}<input type="file" id="ig-music-set" accept="audio/*" hidden></label></div>
     </fieldset>
     <fieldset><legend>ימי סרטון (בשאר ימי הכתיבה: תמונה)</legend>
-      <div class="days">${DAY_NAMES.map((n, i) => `<label class="chip"><input type="checkbox" data-reel-day="${i}" ${c.reelDays.includes(i) ? 'checked' : ''}>${n}</label>`).join('')}</div>
+      <div class="days">${DAY_NAMES.slice(0, 6).map((n, i) => `<label class="chip"><input type="checkbox" data-reel-day="${i}" ${c.reelDays.includes(i) ? 'checked' : ''}>${n}</label>`).join('')}</div>
     </fieldset>
     <label>משפט קבוע בסוף הכיתוב<input id="ig-footer" value="${esc(c.footer)}"></label>
     <details ${connected(c) ? '' : 'open'}><summary>${connected(c) ? 'חיבור מחדש' : 'חיבור החשבון (פעם אחת)'}</summary>
