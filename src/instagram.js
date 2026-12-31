@@ -238,7 +238,7 @@ export async function viewInstagram(id) {
       <label>כתוביות בסרטון (שורה לכל מסך)<textarea id="ig-lines" rows="7">${esc(a.ig?.reelLines || reelLines(a))}</textarea></label>
       <div class="actions">
         <label class="btn ghost file">${hasMusic ? 'החלפת מוזיקה' : 'בחירת מוזיקה'}<input type="file" id="ig-music" accept="audio/*" hidden></label>
-        <span class="muted small">${hasMusic ? 'המוזיקה שמורה ✓' : 'בחרו פעם אחת קובץ מוזיקה רגועה (MP3). <a href="https://pixabay.com/music/search/calm%20piano%20harp/" target="_blank" rel="noopener">מוזיקה חינמית ב-Pixabay</a>'}</span>
+        <span class="muted small">${hasMusic ? 'המוזיקה שמורה ✓ (להחלפה או להאזנה: גם בהגדרות)' : 'בחרו פעם אחת קובץ מוזיקה רגועה (MP3). <a href="https://pixabay.com/music/search/calm%20piano%20harp/" target="_blank" rel="noopener">מוזיקה חינמית ב-Pixabay</a>'}</span>
       </div>
       <div class="actions"><button type="button" class="btn ghost" id="ig-make">יצירת הסרטון (30 שניות)</button></div>
       <video id="ig-video" class="ig-video" controls playsinline ${draft.videoUrl ? `src="${draft.videoUrl}"` : 'hidden'}></video>
@@ -352,10 +352,15 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
 // ---------- הגדרות ----------
 export async function viewIgSettings() {
   const c = await igConfig();
+  const music = await kvGet('igMusic');
   return `<section class="card ig-settings">
     <h2>אינסטגרם</h2>
     <p class="muted small">${connected(c) ? `מחובר: <strong dir="ltr">@${esc(c.username)}</strong> (דף ${esc(c.pageName)})` : 'לא מחובר.'}</p>
     <label>שעת התצוגה המקדימה<input id="ig-time" type="time" value="${esc(c.time)}"></label>
+    <fieldset><legend>מוזיקה לסרטונים</legend>
+      ${music ? `<p class="muted small" dir="auto">${esc(music.name || 'קובץ שמור')}</p><audio id="ig-player" controls></audio>` : '<p class="muted small">עוד לא נבחרה מוזיקה.</p>'}
+      <div class="actions"><label class="btn ghost file">${music ? 'החלפת מוזיקה' : 'בחירת מוזיקה'}<input type="file" id="ig-music-set" accept="audio/*" hidden></label></div>
+    </fieldset>
     <fieldset><legend>ימי סרטון (בשאר ימי הכתיבה: תמונה)</legend>
       <div class="days">${DAY_NAMES.map((n, i) => `<label class="chip"><input type="checkbox" data-reel-day="${i}" ${c.reelDays.includes(i) ? 'checked' : ''}>${n}</label>`).join('')}</div>
     </fieldset>
@@ -378,8 +383,22 @@ export async function viewIgSettings() {
   </section>`;
 }
 
+let playerUrl = '';
 export function bindIgSettings({ toast, render }) {
   if (!$('#ig-time')) return;
+  kvGet('igMusic').then((music) => {
+    const player = $('#ig-player');
+    if (!player || !music) return;
+    URL.revokeObjectURL(playerUrl);
+    player.src = playerUrl = URL.createObjectURL(music);
+  });
+  $('#ig-music-set').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    await kvSet('igMusic', file);
+    draft = {}; // סרטון שנוצר עם המוזיקה הקודמת לא יתפרסם
+    toast('המוזיקה נשמרה', 'ok'); render();
+  });
   for (const [sel, key] of [['#ig-time', 'time'], ['#ig-footer', 'footer']]) {
     $(sel).addEventListener('change', async (e) => {
       await saveConfig({ [key]: e.target.value.trim() || DEFAULTS[key] });

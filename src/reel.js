@@ -60,9 +60,16 @@ export async function makeReel({ image, lines, music, mimeType = reelMimeType(),
     g.drawImage(img, bx - (bw * (z - 1)) / 2, by - (bh * (z - 1)) / 2, bw * z, bh * z);
     g.restore();
 
-    g.fillStyle = 'rgba(255,255,255,.92)';
-    g.beginPath(); g.arc(W / 2, 140, 95, 0, Math.PI * 2); g.fill();
-    g.drawImage(logo, W / 2 - 85, 55, 170, 170);
+    // שורה עליונה: לוגו קטן ולידו שם המרכז (מימין לשמאל)
+    g.direction = 'rtl'; g.textAlign = 'right'; g.textBaseline = 'middle';
+    g.font = "700 40px Assistant, 'Segoe UI', Arial, sans-serif";
+    const name = 'המרכז לבריאות טבעית';
+    const tw = g.measureText(name).width, pill = tw + 156, px = (W - pill) / 2;
+    g.fillStyle = 'rgba(255,255,255,.94)';
+    g.beginPath(); g.roundRect(px, 110, pill, 112, 56); g.fill();
+    g.drawImage(logo, px + pill - 108, 118, 96, 96);
+    g.fillStyle = '#2e5e3e';
+    g.fillText(name, px + pill - 120, 168);
 
     const part = seconds / captions.length;
     const i = Math.min(captions.length - 1, Math.floor(t / part));
