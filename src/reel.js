@@ -71,6 +71,16 @@ export async function makeReel({ image, lines, music, mimeType = reelMimeType(),
     g.fillStyle = '#2e5e3e';
     g.fillText(name, px + pill - 120, 168);
 
+    // כתובת האתר, קבועה בתחתית לכל אורך הסרטון
+    g.direction = 'ltr'; g.textAlign = 'center';
+    g.font = "700 44px Assistant, 'Segoe UI', Arial, sans-serif";
+    const url = 'https://el-habriut.co.il';
+    const uw = g.measureText(url).width + 80;
+    g.fillStyle = 'rgba(255,255,255,.94)';
+    g.beginPath(); g.roundRect((W - uw) / 2, 1650, uw, 92, 46); g.fill();
+    g.fillStyle = '#2e5e3e';
+    g.fillText(url, W / 2, 1698);
+
     const part = seconds / captions.length;
     const i = Math.min(captions.length - 1, Math.floor(t / part));
     g.globalAlpha = Math.min(1, (t - i * part) / 0.5);
@@ -79,9 +89,9 @@ export async function makeReel({ image, lines, music, mimeType = reelMimeType(),
     const rows = wrap(g, captions[i], 860).slice(0, 4);
     const boxH = rows.length * 84 + 56;
     g.fillStyle = 'rgba(46,94,62,.9)';
-    g.beginPath(); g.roundRect(60, 1270, W - 120, boxH, 28); g.fill();
+    g.beginPath(); g.roundRect(60, 1245, W - 120, boxH, 28); g.fill();
     g.fillStyle = '#fff';
-    rows.forEach((r, n) => g.fillText(r, W / 2, 1270 + 70 + n * 84));
+    rows.forEach((r, n) => g.fillText(r, W / 2, 1245 + 70 + n * 84));
     g.globalAlpha = 1;
   };
 
