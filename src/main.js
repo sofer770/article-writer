@@ -201,7 +201,7 @@ async function markTopicUsed(topic, dateKey) {
 }
 const parseTopics = (txt) => txt.split('\n').map((l) => l.replace(/^\s*(\d+[.)]|[-*•])\s*/, '').trim()).filter(Boolean);
 
-const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt, photo_query: o.photo_query });
+const pick = (o) => ({ topic: o.topic, title: o.title, main_keyword: o.main_keyword, meta_description: o.meta_description, long_tail_keywords: o.long_tail_keywords, tags: o.tags, body_markdown: o.body_markdown, image_prompt: o.image_prompt });
 
 // ---------- תזמון ----------
 async function hasArticleFor(dateKey) {

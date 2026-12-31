@@ -10,7 +10,7 @@ const DEFAULT_FOOTER = 'המידע כללי ואינו מחליף ייעוץ ר�
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const DEFAULTS = { time: '10:30', footer: DEFAULT_FOOTER, pexelsKey: '', pageId: '', pageName: '', pageToken: '', igId: '', username: '' };
+const DEFAULTS = { time: '10:30', footer: DEFAULT_FOOTER, pageId: '', pageName: '', pageToken: '', igId: '', username: '' };
 export const igConfig = async () => ({ ...DEFAULTS, ...((await kvGet('ig')) || {}) });
 const saveConfig = async (patch) => kvSet('ig', { ...(await igConfig()), ...patch });
 const connected = (c) => !!(c.pageToken && c.igId && c.pageId);
@@ -113,25 +113,33 @@ export async function publish({ cfg, image, caption, onStep = () => {} }) {
 // ---------- תמונה ----------
 const bitmap = async (src) => createImageBitmap(src instanceof Blob ? src : await (await fetch(src)).blob());
 
-/** חיתוך לריבוע 1080x1080 והוספת הלוגו בפינה */
-export async function composeImage(src) {
-  const img = await bitmap(src);
-  const canvas = Object.assign(document.createElement('canvas'), { width: SIZE, height: SIZE });
-  const g = canvas.getContext('2d');
-  const s = Math.min(img.width, img.height);
-  g.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, SIZE, SIZE);
-  const r = 90, x = 40 + r, y = SIZE - 40 - r;
-  g.fillStyle = 'rgba(255,255,255,.88)';
-  g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-  const logo = await bitmap('./icons/logo.png');
-  g.drawImage(logo, x - 80, y - 80, 160, 160);
-  return new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('לא ניתן ליצור את התמונה'))), 'image/jpeg', 0.92));
+/** מידות לפוסט: רוחב 1080, ויחס בין 4:5 (לאורך) ל-1.91:1 (לרוחב), לפי הכללים של אינסטגרם */
+export function postSize(w, h) {
+  const height = Math.round(SIZE / (w / h));
+  return { width: SIZE, height: Math.min(1350, Math.max(566, height)) };
 }
 
-async function searchPhotos(query, key) {
-  const res = await fetch(`https://api.pexels.com/v1/search?${new URLSearchParams({ query, per_page: 9, orientation: 'square' })}`, { headers: { Authorization: key } });
-  if (!res.ok) throw new Error(res.status === 401 ? 'מפתח Pexels לא תקין' : `שגיאה מ-Pexels (${res.status})`);
-  return (await res.json()).photos || [];
+/** מתאים את תמונת המאמר בלי לחתוך ממנה. אם היחס חורג מהמותר, משלימים ברקע מטושטש של אותה תמונה. */
+export async function composeImage(src, withLogo = true) {
+  const img = await bitmap(src);
+  const { width, height } = postSize(img.width, img.height);
+  const canvas = Object.assign(document.createElement('canvas'), { width, height });
+  const g = canvas.getContext('2d');
+  const draw = (scale) => g.drawImage(img, (width - img.width * scale) / 2, (height - img.height * scale) / 2, img.width * scale, img.height * scale);
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, width, height);
+  g.filter = 'blur(30px)';
+  draw(Math.max(width / img.width, height / img.height) * 1.1);
+  g.filter = 'none';
+  draw(Math.min(width / img.width, height / img.height));
+  if (withLogo) {
+    const r = Math.round(height * 0.075), x = 30 + r, y = height - 30 - r;
+    g.fillStyle = 'rgba(255,255,255,.88)';
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    const logo = await bitmap('./icons/logo.png');
+    g.drawImage(logo, x - r * 0.9, y - r * 0.9, r * 1.8, r * 1.8);
+  }
+  return new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('לא ניתן ליצור את התמונה'))), 'image/jpeg', 0.92));
 }
 
 // ---------- תזמון ----------
@@ -146,12 +154,12 @@ export async function igTick(settings, notify) {
   const a = (await allArticles()).find((x) => x.date === now.dateKey);
   if (!a || a.ig?.publishedAt) return;
   await kvSet('igNotified', now.dateKey);
-  notify('פוסט לאינסטגרם מחכה לאישור', a.title, a.id, 'instagram');
+  notify('פוסט לאינסטגרם: צריך את תמונת המאמר', a.title, a.id, 'instagram');
   if (!location.hash || location.hash === '#/') location.hash = '#/instagram/' + a.id;
 }
 
 // ---------- מסך התצוגה המקדימה ----------
-let draft = {}; // התמונה שנבחרה נשמרת בזיכרון כדי שלא תלך לאיבוד ברענון המסך
+let draft = {}; // התמונה שהועלתה נשמרת בזיכרון כדי שלא תלך לאיבוד ברענון המסך
 let publishing = false;
 
 export async function viewInstagram(id) {
@@ -162,19 +170,19 @@ export async function viewInstagram(id) {
     return `<section class="card"><h2>הפוסט פורסם ✓</h2><p>${esc(a.title)}</p>
       <div class="actions">${a.ig.permalink ? `<a class="btn" href="${esc(a.ig.permalink)}" target="_blank" rel="noopener">לצפייה באינסטגרם</a>` : ''}<a class="btn ghost" href="#/article/${a.id}">חזרה למאמר</a></div></section>`;
   }
-  if (draft.id !== id) draft = { id, image: null, preview: '' };
+  if (draft.id !== id) draft = { id, file: null, image: null, preview: '', logo: true };
   const caption = a.ig?.caption || buildCaption(a, cfg.footer);
   return `<section class="card ig">
     <h2>תצוגה מקדימה לאינסטגרם</h2>
     <p class="muted small">שום דבר לא מתפרסם בלי לחיצה על "מאשר, לפרסם".</p>
     ${connected(cfg) ? `<p class="muted small">יתפרסם בחשבון <strong dir="ltr">@${esc(cfg.username)}</strong></p>` : '<div class="alert soft">אינסטגרם עוד לא מחובר. <a href="#/settings">לחיבור בהגדרות</a></div>'}
-    <h3>1. תמונה</h3>
-    <img id="ig-preview" class="ig-preview" alt="התמונה שתתפרסם" ${draft.preview ? `src="${draft.preview}"` : 'hidden'}>
-    <div class="actions">
-      <label class="btn ghost file">העלאת תמונה מהמחשב<input type="file" id="ig-file" accept="image/*" hidden></label>
-      ${a.image_prompt ? '<button class="btn ghost" id="ig-gemini">העתקת התיאור ופתיחת Gemini</button>' : ''}
+    <h3>1. תמונת המאמר</h3>
+    <p>העלו את התמונה של המאמר, כפי שתופיע באתר. אפשר לבחור קובץ, לגרור לכאן או להדביק (Ctrl+V).</p>
+    <div id="ig-drop" class="ig-drop">
+      <img id="ig-preview" class="ig-preview" alt="התמונה שתתפרסם" ${draft.preview ? `src="${draft.preview}"` : 'hidden'}>
+      <label class="btn ghost file">בחירת תמונה<input type="file" id="ig-file" accept="image/*" hidden></label>
     </div>
-    ${cfg.pexelsKey ? `<div class="key-test"><input id="ig-q" dir="ltr" value="${esc(a.photo_query || '')}" placeholder="search in English, e.g. herbal tea"><button class="btn ghost small" id="ig-search">חיפוש צילום</button></div><div id="ig-photos" class="ig-photos"></div>` : '<p class="muted small">לצילומים אמיתיים בחינם ישירות מכאן, הוסיפו מפתח Pexels בהגדרות.</p>'}
+    <label class="check"><input type="checkbox" id="ig-logo" ${draft.logo ? 'checked' : ''}> להוסיף את הלוגו בפינה</label>
     <h3>2. קישור למאמר</h3>
     <label>מה הקישור למאמר?<input id="ig-link" type="url" dir="ltr" placeholder="https://el-habriut.co.il/..." value="${esc(a.ig?.link || '')}"></label>
     <h3>3. כיתוב <span class="muted small" id="ig-count"></span></h3>
@@ -194,39 +202,30 @@ export function bindInstagram(id, { toast, render, autoBackup }) {
   cap.addEventListener('input', () => { count(); save(); });
   $('#ig-link').addEventListener('input', (e) => { cap.value = withLink(cap.value, e.target.value.trim()); count(); save(); });
 
-  const setImage = async (src, credit) => {
+  const setImage = async (file) => {
+    if (!file?.type.startsWith('image/')) return;
     try {
-      status('מכין את התמונה...');
-      const blob = await composeImage(src);
+      status('מתאים את התמונה...');
+      const logo = $('#ig-logo').checked;
+      const blob = await composeImage(file, logo);
       if (draft.preview) URL.revokeObjectURL(draft.preview);
-      draft = { id, image: blob, preview: URL.createObjectURL(blob) };
+      draft = { id, file, logo, image: blob, preview: URL.createObjectURL(blob) };
       const img = $('#ig-preview'); img.src = draft.preview; img.hidden = false;
       $('#ig-publish').disabled = publishing || !connected(await igConfig());
-      status(credit || '');
+      const { width, height } = await createImageBitmap(blob);
+      status(`התמונה מוכנה: ${width}x${height} פיקסלים`);
     } catch (e) { console.error(e); status('לא הצלחתי לטעון את התמונה: ' + e.message, 'err'); }
   };
-  $('#ig-file').addEventListener('change', (e) => e.target.files[0] && setImage(e.target.files[0]));
-  $('#ig-gemini')?.addEventListener('click', async () => {
-    const a = await getArticle(id);
-    try { await navigator.clipboard.writeText(a.image_prompt); toast('התיאור הועתק. הדביקו אותו ב-Gemini (Ctrl+V)', 'ok'); } catch {}
-    window.open('https://gemini.google.com/app', '_blank', 'noopener');
-  });
-  const search = async () => {
-    const q = $('#ig-q').value.trim();
-    if (!q) return;
-    try {
-      status('מחפש...');
-      const photos = await searchPhotos(q, (await igConfig()).pexelsKey);
-      $('#ig-photos').innerHTML = photos.map((p, i) => `<button type="button" data-i="${i}"><img src="${esc(p.src.tiny)}" alt="${esc(p.alt)}"></button>`).join('');
-      status(photos.length ? 'בחרו צילום. מקור: Pexels' : 'לא נמצאו צילומים, נסו מילים אחרות.');
-      $('#ig-photos').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
-        const p = photos[Number(b.dataset.i)];
-        setImage(p.src.large2x, `צילום: ${p.photographer} / Pexels`);
-      }));
-    } catch (e) { console.error(e); status(e.message, 'err'); }
+  $('#ig-file').addEventListener('change', (e) => setImage(e.target.files[0]));
+  $('#ig-logo').addEventListener('change', (e) => { draft.logo = e.target.checked; setImage(draft.file); });
+  const drop = $('#ig-drop');
+  drop.addEventListener('dragover', (e) => e.preventDefault());
+  drop.addEventListener('drop', (e) => { e.preventDefault(); setImage(e.dataTransfer.files[0]); });
+  // onpaste ולא addEventListener, כדי שלא יצטברו מאזינים בכל ציור מחדש של המסך
+  document.onpaste = (e) => {
+    const file = e.clipboardData?.files[0];
+    if (file && cap.isConnected) { e.preventDefault(); setImage(file); }
   };
-  $('#ig-search')?.addEventListener('click', search);
-  if ($('#ig-q')?.value && !draft.image) search();
 
   $('#ig-publish').addEventListener('click', async () => {
     if (publishing || !draft.image) return;
@@ -258,10 +257,7 @@ export async function viewIgSettings() {
   return `<section class="card ig-settings">
     <h2>אינסטגרם</h2>
     <p class="muted small">${connected(c) ? `מחובר: <strong dir="ltr">@${esc(c.username)}</strong> (דף ${esc(c.pageName)})` : 'לא מחובר.'}</p>
-    <div class="grid2">
-      <label>שעת התצוגה המקדימה<input id="ig-time" type="time" value="${esc(c.time)}"></label>
-      <label>מפתח Pexels (חינם, לא חובה)<input id="ig-pexels" class="secret" dir="ltr" autocomplete="off" spellcheck="false" value="${esc(c.pexelsKey)}"></label>
-    </div>
+    <label>שעת התצוגה המקדימה<input id="ig-time" type="time" value="${esc(c.time)}"></label>
     <label>משפט קבוע בסוף הכיתוב<input id="ig-footer" value="${esc(c.footer)}"></label>
     <details ${connected(c) ? '' : 'open'}><summary>${connected(c) ? 'חיבור מחדש' : 'חיבור החשבון (פעם אחת)'}</summary>
       <ol class="small muted">
@@ -283,7 +279,7 @@ export async function viewIgSettings() {
 
 export function bindIgSettings({ toast, render }) {
   if (!$('#ig-time')) return;
-  for (const [sel, key] of [['#ig-time', 'time'], ['#ig-pexels', 'pexelsKey'], ['#ig-footer', 'footer']]) {
+  for (const [sel, key] of [['#ig-time', 'time'], ['#ig-footer', 'footer']]) {
     $(sel).addEventListener('change', async (e) => {
       await saveConfig({ [key]: e.target.value.trim() || DEFAULTS[key] });
       toast('נשמר ✓', 'ok');
