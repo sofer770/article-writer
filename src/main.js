@@ -2,6 +2,7 @@ import { kvGet, kvSet, putArticle, getArticle, deleteArticle, allArticles } from
 import { israelNow, isWritingDay, nextWritingSlot, DAY_NAMES, hebrewDateLabel } from './calendar.js';
 import { writeArticle, writeImagePrompt, friendlyError, testKey, cleanKey, isApiKey, cleanWorkspaceId, DEFAULT_MODEL } from './generate.js';
 import { articleToDocx, docxFileName } from './word.js';
+import { sendArticle, sendTest, mailScript, cleanMailUrl } from './mail.js';
 import { DEFAULT_PROMPT } from './default-prompt.js';
 import { DEFAULT_TOPICS } from './topics.js';
 
@@ -11,7 +12,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const DEFAULTS = {
   apiKey: '', workspaceId: '', model: DEFAULT_MODEL, time: '10:00', days: [0, 1, 2, 3, 4],
   skipHolidays: true, skipErev: false, basePrompt: DEFAULT_PROMPT, autoSave: true,
-  topics: DEFAULT_TOPICS, usedTopics: [],
+  topics: DEFAULT_TOPICS, usedTopics: [], autoSend: true, mailUrl: '', mailToken: '',
 };
 let settings = { ...DEFAULTS };
 let busy = null; // { label, chars, abort }
@@ -119,6 +120,68 @@ async function backupNow() {
   render();
 }
 
+// ---------- שליחה במייל ----------
+const MAIL_RETRY = 15 * 60 * 1000;
+const MAIL_KEEP = 7 * 24 * 60 * 60 * 1000; // אחרי שבוע מפסיקים לנסות לבד
+const mailState = (id) => kvGet('mail:' + id);
+
+/** מסמן שהמאמר מחכה לשליחה. הסימון נשמר, ולכן השליחה ממשיכה גם אם האפליקציה נסגרה או שלא היה אינטרנט. */
+const queueMail = (id) => kvSet('mail:' + id, { status: 'pending', key: crypto.randomUUID(), queuedAt: Date.now() });
+
+/** שולח מאמר שמחכה לשליחה. מחזיר הודעת שגיאה, או null אם נשלח. */
+async function sendQueued(id) {
+  const run = async () => {
+    const st = await mailState(id);
+    if (st?.status !== 'pending') return null;
+    const a = await getArticle(id);
+    if (!a) return null;
+    let error = null;
+    try {
+      await sendArticle({ url: settings.mailUrl, token: settings.mailToken, key: st.key, article: a, bodyHtml: mdToHtml(a.body_markdown), esc });
+    } catch (e) { console.warn(e); error = e?.message || String(e); }
+    // אם בזמן השליחה נכתבה גרסה חדשה, הסימון שלה נשאר
+    if ((await mailState(id))?.key === st.key) await kvSet('mail:' + id, error ? { ...st, error, retryAt: Date.now() + MAIL_RETRY } : { status: 'sent', key: st.key, at: Date.now() });
+    return error;
+  };
+  // מונע שליחה כפולה אם האפליקציה פתוחה בשני חלונות
+  return navigator.locks ? navigator.locks.request('send-mail', run) : run();
+}
+
+async function waitingMail() {
+  const out = [];
+  for (const a of await allArticles()) {
+    if (Date.now() - (a.updatedAt || a.createdAt || 0) > MAIL_KEEP) continue;
+    const st = await mailState(a.id);
+    if (st?.status === 'pending' && Date.now() - st.queuedAt < MAIL_KEEP) out.push({ a, st });
+  }
+  return out;
+}
+
+let flushing = false;
+async function flushMail() {
+  if (flushing || !settings.autoSend || !settings.mailUrl) return;
+  flushing = true;
+  try {
+    for (const { a, st } of await waitingMail()) {
+      if (Date.now() < (st.retryAt || 0)) continue;
+      const error = await sendQueued(a.id);
+      toast(error ? 'המאמר לא נשלח במייל: ' + error : 'המאמר נשלח למייל', error ? 'err' : 'ok');
+      refreshMailLine(a.id);
+    }
+  } finally { flushing = false; }
+}
+
+const fmtTime = (t) => new Date(t).toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' });
+function mailLine(st) {
+  if (!st) return '';
+  if (st.status === 'sent') return `נשלח למייל ב-${fmtTime(st.at)}`;
+  return st.error ? `לא נשלח למייל: ${st.error}` : 'מחכה לשליחה למייל';
+}
+async function refreshMailLine(id) {
+  const el = $('#mail-line');
+  if (el?.dataset.id === id) el.textContent = mailLine(await mailState(id));
+}
+
 async function download(a) {
   const blob = await articleToDocx(a);
   if (window.showSaveFilePicker) {
@@ -168,11 +231,13 @@ async function runWrite({ dateKey, auto, rewriteOf, feedback }) {
     await putArticle(a);
     if (topic) await markTopicUsed(topic, dateKey);
     if (settings.autoSave) { try { await saveToFolder(a, false); } catch (e) { console.warn(e); } }
+    if (settings.autoSend && settings.mailUrl) await queueMail(a.id);
     await autoBackup();
     busy = null;
     notify(prev ? 'הגרסה החדשה מוכנה' : 'המאמר היומי מוכן! ✍️', a.title, a.id);
     toast(prev ? 'הגרסה החדשה מוכנה' : 'המאמר מוכן: ' + a.title, 'ok');
     location.hash = '#/article/' + a.id;
+    flushMail(); // ברקע, כדי לא לעכב את ההודעה שהמאמר מוכן
     return a;
   } catch (e) {
     busy = null;
@@ -208,6 +273,7 @@ async function hasArticleFor(dateKey) {
 }
 async function schedulerTick() {
   await loadSettings();
+  flushMail();
   if (busy || !settings.apiKey) return;
   const now = israelNow();
   if (now.minutes < timeMinutes()) return;
@@ -274,6 +340,11 @@ async function viewHome() {
   if (!(await folderHandle())) status += `<div class="alert soft">אין גיבוי אוטומטי, כי לא נבחרה תיקייה. אם נתוני Chrome יימחקו, המאמרים יאבדו. <a href="#/settings">לבחירת תיקייה</a></div>`;
   else if (backup.error) status += `<div class="alert">הגיבוי האחרון לא נשמר: ${esc(backup.error)} <button class="link" id="backup-now">גיבוי עכשיו</button></div>`;
 
+  if (settings.autoSend && settings.mailUrl) {
+    const failed = (await waitingMail()).filter((w) => w.st.error);
+    if (failed.length) status += `<div class="alert">המאמר "${esc(failed[0].a.title)}" לא נשלח למייל: ${esc(failed[0].st.error)} ננסה שוב לבד. <a href="#/settings">להגדרות</a></div>`;
+  }
+
   let next = '';
   if (slot) next = slot.today ? `היום ב-${settings.time}` : slot.tomorrow ? `מחר ב-${settings.time}` : `${fmtDate(slot.dateKey)} ב-${settings.time}`;
   const holidayNote = day.holiday ? `<p class="muted">היום ${esc(day.holiday)}, אין כתיבה אוטומטית.</p>` : '';
@@ -333,10 +404,12 @@ async function viewArticle(id, mode) {
   return `${busy ? busyCard() : ''}
   <article class="card article">
     <p class="muted small">${fmtDate(a.date)} · ${words(a.body_markdown).toLocaleString('he-IL')} מילים${a.savedFile ? ` · נשמר בתיקייה: ${esc(a.savedFile)}` : ''}</p>
+    <p class="muted small" id="mail-line" data-id="${a.id}">${esc(mailLine(await mailState(a.id)))}</p>
     <h1>${esc(a.title)}</h1>
     <div class="toolbar">
       <button class="btn" id="dl">הורדת Word</button>
       <button class="btn ghost" id="copy">העתקת הטקסט</button>
+      ${settings.mailUrl ? '<button class="btn ghost" id="send-mail">שליחה למייל</button>' : ''}
       <a class="btn ghost" href="#/article/${a.id}/edit">עריכה</a>
       <button class="btn ghost" id="rewrite" ${busy ? 'disabled' : ''}>כתוב מחדש</button>
       <button class="btn ghost danger" id="del">מחיקה</button>
@@ -368,6 +441,7 @@ async function viewArticle(id, mode) {
 const seoRow = (k, v) => `<div><dt>${k}</dt><dd><span>${esc(v)}</span><button class="link copy" data-copy="${esc(v)}">העתקה</button></dd></div>`;
 
 async function viewSettings() {
+  if (!settings.mailToken) { settings.mailToken = crypto.randomUUID(); await saveSettings(); }
   const folder = await folderHandle();
   const backup = (await kvGet('backupState')) || {};
   const notif = !('Notification' in window) ? 'לא נתמך' : Notification.permission === 'granted' ? 'פעילות ✓' : Notification.permission === 'denied' ? 'חסומות (יש לאפשר בהגדרות Chrome)' : 'כבויות';
@@ -400,6 +474,23 @@ async function viewSettings() {
       <p class="muted small">אחרי כל מאמר נשמר בתיקייה הזו קובץ גיבוי עם כל המאמרים וההגדרות, בלי מפתח ה-API.</p>
       <div class="actions"><button class="btn ghost" id="pick-folder">${folder ? 'החלפת תיקייה' : 'בחירת תיקייה'}</button></div>
       <label class="check"><input type="checkbox" id="s-autosave" ${settings.autoSave ? 'checked' : ''}> לשמור בתיקייה גם קובץ Word של כל מאמר חדש</label>
+    </fieldset>
+    <fieldset id="mail"><legend>שליחה אוטומטית למייל</legend>
+      <p class="muted small">כל מאמר נשלח למייל שלכם מיד אחרי שהוא נכתב, עם קובץ Word מצורף. ההתקנה חד פעמית ובחינם, והמייל נשלח מחשבון Google שלכם אל עצמו.</p>
+      <details ${settings.mailUrl ? '' : 'open'}><summary class="small">איך מתקינים</summary><ol class="small">
+        <li><button type="button" class="link" id="copy-script">העתקת הקוד</button>, ואז לפתוח <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">פרויקט חדש ב-Google Apps Script</a> בחשבון שאליו יגיעו המאמרים.</li>
+        <li>למחוק את מה שכתוב שם, להדביק את הקוד וללחוץ על סמל השמירה.</li>
+        <li>ללחוץ Deploy (פריסה), אחר כך New deployment, ובגלגל השיניים לבחור Web app.</li>
+        <li>בשדה Execute as לבחור Me, ובשדה Who has access לבחור Anyone. ללחוץ Deploy ולאשר את הגישה.</li>
+        <li>אם Google מזהיר שהאפליקציה לא מאומתת: זה הקוד שהדבקתם עכשיו. לוחצים Advanced ואז Go to.</li>
+        <li>להעתיק את הכתובת שמופיעה תחת Web app (מסתיימת ב-exec) ולהדביק אותה כאן.</li>
+      </ol></details>
+      <label>כתובת הסקריפט
+        <input id="s-mail" value="${esc(settings.mailUrl)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" spellcheck="false" dir="ltr">
+        <span class="small err" id="s-mail-err" hidden>הערך לא נשמר. הכתובת צריכה להתחיל ב-https://script.google.com/macros/s/ ולהסתיים ב-/exec.</span>
+      </label>
+      <div class="key-test"><button type="button" class="btn ghost small" id="mail-test">שליחת מייל בדיקה</button> <span id="mail-test-out" class="small"></span></div>
+      <label class="check"><input type="checkbox" id="s-autosend" ${settings.autoSend ? 'checked' : ''}> לשלוח כל מאמר חדש אוטומטית</label>
     </fieldset>
     <fieldset><legend>התראות</legend>
       <p class="muted small">מצב: ${notif}</p>
@@ -480,6 +571,14 @@ function bind(page, id, mode) {
       catch { await navigator.clipboard.writeText(text); }
       toast('הטקסט הועתק', 'ok');
     });
+    $('#send-mail')?.addEventListener('click', async () => {
+      const b = $('#send-mail'); b.disabled = true; b.textContent = 'שולח...';
+      await queueMail(id);
+      const error = await sendQueued(id);
+      toast(error ? 'המאמר לא נשלח: ' + error : 'המאמר נשלח למייל', error ? 'err' : 'ok');
+      if (b.isConnected) { b.disabled = false; b.textContent = 'שליחה למייל'; }
+      refreshMailLine(id);
+    });
     $('#rewrite')?.addEventListener('click', () => { $('#rewrite-box').hidden = false; $('#feedback').focus(); });
     $('#cancel-rewrite')?.addEventListener('click', () => ($('#rewrite-box').hidden = true));
     $('#do-rewrite')?.addEventListener('click', () => runWrite({ rewriteOf: id, feedback: $('#feedback').value }));
@@ -526,8 +625,14 @@ function bind(page, id, mode) {
       $('#s-key-err').hidden = ok;
       return { ok, key: ok ? key : settings.apiKey };
     };
+    const readMail = () => {
+      const raw = $('#s-mail').value.trim(); const url = cleanMailUrl(raw); const ok = !raw || !!url;
+      $('#s-mail-err').hidden = ok;
+      return { ok, url: ok ? url : settings.mailUrl };
+    };
     const collect = async (showToast) => {
-      const ws = readWorkspace(); const k = readKey();
+      const ws = readWorkspace(); const k = readKey(); const mail = readMail();
+      settings.mailUrl = mail.url; settings.autoSend = $('#s-autosend').checked;
       settings.apiKey = k.key; settings.workspaceId = ws.id;
       settings.time = $('#s-time').value || '10:00';
       settings.model = $('#s-model').value;
@@ -539,8 +644,9 @@ function bind(page, id, mode) {
       await saveSettings();
       if (!k.ok) toast('מפתח ה-API לא תקין ולא נשמר', 'err');
       else if (!ws.ok) toast('מזהה סביבת העבודה לא תקין ולא נשמר', 'err');
+      else if (!mail.ok) toast('כתובת הסקריפט לא תקינה ולא נשמרה', 'err');
       else if (showToast) toast(showToast, 'ok');
-      return ws.ok && k.ok;
+      return ws.ok && k.ok && mail.ok;
     };
     // שמירה אוטומטית של כל שינוי, בלי צורך ללחוץ על כפתור
     $('#s-test').addEventListener('click', async () => {
@@ -553,6 +659,17 @@ function bind(page, id, mode) {
         await testKey({ apiKey: key, workspaceId: readWorkspace().id });
         out.textContent = 'המפתח עובד ✓'; out.className = 'small ok';
       } catch (e) { console.error(e); out.textContent = friendlyError(e); out.className = 'small err'; }
+    });
+    $('#copy-script').addEventListener('click', async () => { await navigator.clipboard.writeText(mailScript(settings.mailToken)); toast('הקוד הועתק', 'ok'); });
+    $('#mail-test').addEventListener('click', async () => {
+      const out = $('#mail-test-out'); const { ok, url } = readMail();
+      if (!ok) { out.textContent = ''; return; }
+      if (!url) { out.textContent = 'צריך להדביק את כתובת הסקריפט'; return; }
+      out.textContent = 'שולח...'; out.className = 'small muted';
+      try {
+        await sendTest({ url, token: settings.mailToken });
+        out.textContent = 'נשלח ✓ בדקו את תיבת המייל'; out.className = 'small ok';
+      } catch (e) { out.textContent = e.message; out.className = 'small err'; }
     });
     let keyTimer;
     $('#s-key').addEventListener('input', () => { clearTimeout(keyTimer); keyTimer = setTimeout(() => collect($('#s-key').value.trim() ? 'המפתח נשמר ✓' : null).then(schedulerTick), 600); });
@@ -591,7 +708,7 @@ function bind(page, id, mode) {
       try {
         const data = JSON.parse(await e.target.files[0].text());
         for (const a of data.articles || []) if (a.id && a.title) await putArticle(a);
-        if (data.app === 'article-writer' && data.settings) { settings = { ...DEFAULTS, ...data.settings, apiKey: settings.apiKey || '', workspaceId: cleanWorkspaceId(data.settings.workspaceId) }; await saveSettings(); }
+        if (data.app === 'article-writer' && data.settings) { const { autoSend, mailUrl, mailToken } = settings; settings = { ...DEFAULTS, ...data.settings, ...(cleanMailUrl(data.settings.mailUrl) ? {} : { autoSend, mailUrl, mailToken }), apiKey: settings.apiKey || '', workspaceId: cleanWorkspaceId(data.settings.workspaceId) }; await saveSettings(); }
         await autoBackup();
         toast(`יובאו ${(data.articles || []).length} מאמרים`, 'ok'); render();
       } catch { toast('קובץ הגיבוי לא תקין', 'err'); }
