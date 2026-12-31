@@ -1,4 +1,4 @@
-const CACHE = 'article-writer-v15';
+const CACHE = 'article-writer-v16';
 const SHELL = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/logo.png'];
 
 self.addEventListener('install', (e) => {
